@@ -40,6 +40,26 @@ impl Building {
         self.construction_set.layer(group.layers[r.layer_idx]).unwrap()
     }
 
+    /// Whether a layer joins toward the negative-normal side of its face.
+    /// A layer with a higher-priority layer on only one side faces away from it;
+    /// otherwise (equal priorities, or higher on both sides) the layer's position
+    /// relative to the face plane decides.
+    fn layer_faces_negative(&self, face_id: Id, layer_idx: usize) -> bool {
+        let face = self.topology.face(face_id).unwrap();
+        let group = self.construction_set.layer_group(face.layer_group_id.unwrap()).unwrap();
+        let layer = self.construction_set.layer(group.layers[layer_idx]).unwrap();
+        let higher = |id: &Id| self.construction_set.layer(*id).unwrap().priority > layer.priority;
+
+        let higher_above = group.layers[layer_idx + 1..].iter().any(|id| higher(id));
+        let higher_below = group.layers[..layer_idx].iter().any(|id| higher(id));
+
+        match (higher_above, higher_below) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => group.layer_offsets[layer_idx] + layer.thickness * 0.5 < 0.0,
+        }
+    }
+
     pub fn from_data(mut topology: Topology, construction_set: ConstructionSet) -> Result<Self, String> {
         let face_ids: Vec<_> = topology.faces.ids().collect();
         for face_id in face_ids {
@@ -114,7 +134,7 @@ impl Building {
         let joint_frame =Frame::from_origin_normal(edge_point, joint_edge_dir);
 
         // Everything in this scope is read-only.
-        let (face0_edge_idx, face1_edge_idx, face0_reversed, face1_reversed, n0, n1, p01, p02, p11, p12, parallel_offset) = 
+        let (face0_edge_idx, face1_edge_idx, face0_reversed, face1_reversed, n0, n1, p01, p02, p11, p12, parallel_offset, face0_on_face1_positive_side) =
         {
             let face0 = self.topology.face(face0_id).unwrap();
             let group0 = self.construction_set.layer_group(face0.layer_group_id.unwrap()).unwrap();
@@ -170,9 +190,14 @@ impl Building {
                     None
                 };
 
+            // n0 is face0's outward edge normal, so face0's body extends along -n0.
+            // Face0 sits on the positive side of face1 when -n0 points along face1's normal.
+            let m1 = normalize_2d(project_vector_to_frame(&joint_frame, &face1_normal));
+            let face0_on_face1_positive_side = -(n0.x * m1.x + n0.z * m1.z) > 0.0;
+
             assert!((n0.x * n0.x + n0.z * n0.z - 1.0).abs() < 1e-9);
             assert!((n1.x * n1.x + n1.z * n1.z - 1.0).abs() < 1e-9);
-            (face0_edge_idx, face1_edge_idx, face0_reversed, face1_reversed, n0, n1, p01, p02, p11, p12, parallel_offset)
+            (face0_edge_idx, face1_edge_idx, face0_reversed, face1_reversed, n0, n1, p01, p02, p11, p12, parallel_offset, face0_on_face1_positive_side)
 
         };
 
@@ -247,17 +272,13 @@ impl Building {
                 }
             }
 
+            // Face0's layer stops at the surface of face1's layer that faces it:
+            // inner (p01 line) and outer (p02 line) both meet that one surface.
             JointType::Butt => {
-                if same_side {
+                if face0_on_face1_positive_side {
                     (
-                        offset_from_intersection(i11, p01, n0),
-                        offset_from_intersection(i21, p01, n0),
-                        None,
-                    )
-                } else if face0_flipped {
-                    (
-                        offset_from_intersection(i22, p01, n0),
                         offset_from_intersection(i12, p01, n0),
+                        offset_from_intersection(i22, p01, n0),
                         None,
                     )
                 } else {
@@ -438,13 +459,10 @@ impl Building {
                 in &priority_layers[cursor..end]
             {
                 let index = layer_ref.assembly_idx;
-                let scan_cw = {
-                    let face = self.topology.face(layer_ref.face_id).unwrap();
-                    let group = self.construction_set.layer_group(face.layer_group_id.unwrap()).unwrap();
-                    group.layers[layer_ref.layer_idx + 1..].iter().any(|id| {
-                        self.construction_set.layer(*id).unwrap().priority > layer_priority
-                    })
-                };
+                // Walk toward the neighbour on the side of the face this layer faces.
+                // Without this, every layer of a face walks to its +normal neighbour,
+                // which only works when the edge has two faces.
+                let scan_cw = self.layer_faces_negative(layer_ref.face_id, layer_ref.layer_idx);
 
                 let mut candidate_index = index;
 
