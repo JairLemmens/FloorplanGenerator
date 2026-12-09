@@ -40,6 +40,26 @@ impl Building {
         self.construction_set.layer(group.layers[r.layer_idx]).unwrap()
     }
 
+    /// Whether a layer joins toward the negative-normal side of its face.
+    /// A layer with a higher-priority layer on only one side faces away from it;
+    /// otherwise (equal priorities, or higher on both sides) the layer's position
+    /// relative to the face plane decides.
+    fn layer_faces_negative(&self, face_id: Id, layer_idx: usize) -> bool {
+        let face = self.topology.face(face_id).unwrap();
+        let group = self.construction_set.layer_group(face.layer_group_id.unwrap()).unwrap();
+        let layer = self.construction_set.layer(group.layers[layer_idx]).unwrap();
+        let higher = |id: &Id| self.construction_set.layer(*id).unwrap().priority > layer.priority;
+
+        let higher_above = group.layers[layer_idx + 1..].iter().any(|id| higher(id));
+        let higher_below = group.layers[..layer_idx].iter().any(|id| higher(id));
+
+        match (higher_above, higher_below) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => group.layer_offsets[layer_idx] + layer.thickness * 0.5 < 0.0,
+        }
+    }
+
     pub fn from_data(mut topology: Topology, construction_set: ConstructionSet) -> Result<Self, String> {
         let face_ids: Vec<_> = topology.faces.ids().collect();
         for face_id in face_ids {
@@ -97,7 +117,7 @@ impl Building {
         face.geometry(&self.topology,&self.construction_set)
     }
 
-    pub fn apply_joint(&mut self,face0_idx: usize,face1_idx: usize,joint_edge_id: Id,layer0_idx: usize,layer1_idx: usize,mut joint_type: JointType,candidate_layers_reversed: bool,) {
+    pub fn apply_joint(&mut self,face0_idx: usize,face1_idx: usize,joint_edge_id: Id,layer0_idx: usize,layer1_idx: usize,mut joint_type: JointType,debug: bool,) {
 
         let (joint_edge_vert0, joint_edge_vert1, face0_id, face1_id) = {
             let joint_edge = self.topology.edge(joint_edge_id).unwrap();
@@ -114,7 +134,7 @@ impl Building {
         let joint_frame =Frame::from_origin_normal(edge_point, joint_edge_dir);
 
         // Everything in this scope is read-only.
-        let (face0_edge_idx, face1_edge_idx, face0_reversed, face1_reversed, n0, n1, p01, p02, p11, p12, parallel_offset) = 
+        let (face0_edge_idx, face1_edge_idx, face0_reversed, face1_reversed, n0, n1, p01, p02, p11, p12, parallel_offset, face0_on_face1_positive_side) =
         {
             let face0 = self.topology.face(face0_id).unwrap();
             let group0 = self.construction_set.layer_group(face0.layer_group_id.unwrap()).unwrap();
@@ -170,9 +190,14 @@ impl Building {
                     None
                 };
 
+            // n0 is face0's outward edge normal, so face0's body extends along -n0.
+            // Face0 sits on the positive side of face1 when -n0 points along face1's normal.
+            let m1 = normalize_2d(project_vector_to_frame(&joint_frame, &face1_normal));
+            let face0_on_face1_positive_side = -(n0.x * m1.x + n0.z * m1.z) > 0.0;
+
             assert!((n0.x * n0.x + n0.z * n0.z - 1.0).abs() < 1e-9);
             assert!((n1.x * n1.x + n1.z * n1.z - 1.0).abs() < 1e-9);
-            (face0_edge_idx, face1_edge_idx, face0_reversed, face1_reversed, n0, n1, p01, p02, p11, p12, parallel_offset)
+            (face0_edge_idx, face1_edge_idx, face0_reversed, face1_reversed, n0, n1, p01, p02, p11, p12, parallel_offset, face0_on_face1_positive_side)
 
         };
 
@@ -180,6 +205,15 @@ impl Building {
         let _cross = n0.x * n1.z - n0.z * n1.x;
 
         let flip = _cross.atan2(_dot).rem_euclid(std::f64::consts::TAU)< std::f64::consts::PI;
+
+        if debug {
+            let uuid0 = self.topology.face(face0_id).unwrap().uuid.clone();
+            let uuid1 = self.topology.face(face1_id).unwrap().uuid.clone();
+            debug_log(&format!(
+                "joint {:?}: face {} (layer {}) <-> face {} (layer {}) | flip={}",
+                joint_type, uuid0, layer0_idx, uuid1, layer1_idx, flip
+            ));
+        }
 
         if _dot.abs() > 0.9 {
             if joint_type == JointType::DoubleButt {
@@ -210,9 +244,14 @@ impl Building {
             _ => return,
         };
 
+        // A reversed candidate layer order means face1 is effectively seen from the other side.
+        let same_side = face0_reversed == face1_reversed;
+        // When the faces are on opposite sides, `flip` decides which one counts as reversed.
+        let face0_flipped = face0_reversed ^ flip;
+
         let (face0_inner, face0_outer, face1_offsets) = match joint_type {
             JointType::Miter => {
-                if face0_reversed == face1_reversed {
+                if same_side {
                     (
                         offset_from_intersection(i12, p01, n0),
                         offset_from_intersection(i21, p01, n0),
@@ -233,46 +272,26 @@ impl Building {
                 }
             }
 
+            // Face0's layer stops at the surface of face1's layer that faces it:
+            // inner (p01 line) and outer (p02 line) both meet that one surface.
             JointType::Butt => {
-                if candidate_layers_reversed {
+                if face0_on_face1_positive_side {
                     (
                         offset_from_intersection(i12, p01, n0),
                         offset_from_intersection(i22, p01, n0),
                         None,
                     )
-                } else if face0_reversed == face1_reversed {
+                } else {
                     (
                         offset_from_intersection(i11, p01, n0),
                         offset_from_intersection(i21, p01, n0),
                         None,
                     )
-                } else {
-                    let mut reversed0 = face0_reversed;
-                    let mut reversed1 = face1_reversed;
-
-                    if flip {
-                        reversed0 = !reversed0;
-                        reversed1 = !reversed1;
-                    }
-
-                    if reversed0 && !reversed1 {
-                        (
-                            offset_from_intersection(i22, p01, n0),
-                            offset_from_intersection(i12, p01, n0),
-                            None,
-                        )
-                    } else {
-                        (
-                            offset_from_intersection(i11, p01, n0),
-                            offset_from_intersection(i21, p01, n0),
-                            None,
-                        )
-                    }
                 }
             }
 
             JointType::DoubleButt => {
-                if face0_reversed == face1_reversed {
+                if same_side {
                     (
                         offset_from_intersection(i12, p01, n0),
                         offset_from_intersection(i22, p01, n0),
@@ -281,34 +300,24 @@ impl Building {
                             offset_from_intersection(i22, p11, n1),
                         )),
                     )
+                } else if face0_flipped {
+                    (
+                        offset_from_intersection(i11, p01, n0),
+                        offset_from_intersection(i21, p01, n0),
+                        Some((
+                            offset_from_intersection(i21, p11, n1),
+                            offset_from_intersection(i22, p11, n1),
+                        )),
+                    )
                 } else {
-                    let mut reversed0 = face0_reversed;
-                    let mut reversed1 = face1_reversed;
-
-                    if flip {
-                        reversed0 = !reversed0;
-                        reversed1 = !reversed1;
-                    }
-
-                    if reversed0 && !reversed1 {
-                        (
-                            offset_from_intersection(i11, p01, n0),
-                            offset_from_intersection(i21, p01, n0),
-                            Some((
-                                offset_from_intersection(i21, p11, n1),
-                                offset_from_intersection(i22, p11, n1),
-                            )),
-                        )
-                    } else {
-                        (
-                            offset_from_intersection(i12, p01, n0),
-                            offset_from_intersection(i22, p01, n0),
-                            Some((
-                                offset_from_intersection(i11, p11, n1),
-                                offset_from_intersection(i12, p11, n1),
-                            )),
-                        )
-                    }
+                    (
+                        offset_from_intersection(i12, p01, n0),
+                        offset_from_intersection(i22, p01, n0),
+                        Some((
+                            offset_from_intersection(i11, p11, n1),
+                            offset_from_intersection(i12, p11, n1),
+                        )),
+                    )
                 }
             }
         };
@@ -328,7 +337,7 @@ impl Building {
         }
     }  
 
-    pub fn solve_joint(&mut self,joint_edge_id: Id) -> HashMap<LayerRef, LayerRef> {
+    pub fn solve_joint(&mut self,joint_edge_id: Id, debug: bool) -> HashMap<LayerRef, LayerRef> {
         
         let (joint_faces, edge_v0, edge_v1) = {
             let edge = self.topology.edge(joint_edge_id).unwrap();
@@ -450,13 +459,10 @@ impl Building {
                 in &priority_layers[cursor..end]
             {
                 let index = layer_ref.assembly_idx;
-                let scan_cw = {
-                    let face = self.topology.face(layer_ref.face_id).unwrap();
-                    let group = self.construction_set.layer_group(face.layer_group_id.unwrap()).unwrap();
-                    group.layers[layer_ref.layer_idx + 1..].iter().any(|id| {
-                        self.construction_set.layer(*id).unwrap().priority > layer_priority
-                    })
-                };
+                // Walk toward the neighbour on the side of the face this layer faces.
+                // Without this, every layer of a face walks to its +normal neighbour,
+                // which only works when the edge has two faces.
+                let scan_cw = self.layer_faces_negative(layer_ref.face_id, layer_ref.layer_idx);
 
                 let mut candidate_index = index;
 
@@ -501,7 +507,7 @@ impl Building {
                                 layer_ref.layer_idx,
                                 candidate_ref.layer_idx,
                                 JointType::Butt,
-                                flip_layers,
+                                debug,
                             );
                           
                             layer_joints.insert(layer_ref, candidate_ref);
@@ -534,7 +540,7 @@ impl Building {
                                 layer_ref.layer_idx,
                                 candidate_ref.layer_idx,
                                 JointType::Butt,
-                                flip_layers,
+                                debug,
                             );
 
                             layer_joints.insert(layer_ref, candidate_ref);
@@ -555,7 +561,7 @@ impl Building {
                                 layer_ref.layer_idx,
                                 candidate_ref.layer_idx,
                                 JointType::Miter,
-                                flip_layers,
+                                debug,
                             );
                         } else {
                             self.apply_joint(
@@ -565,7 +571,7 @@ impl Building {
                                 layer_ref.layer_idx,
                                 candidate_ref.layer_idx,
                                 JointType::DoubleButt,
-                                flip_layers,
+                                debug,
                             );
 
                             covered.insert(candidate_ref, layer_ref);
@@ -586,10 +592,34 @@ impl Building {
         layer_joints
     }
     
-    pub fn solve_joints(&mut self){
+    pub fn solve_joints(&mut self, debug: bool){
         for edge_id in self.topology.edges.ids().collect::<Vec<_>>(){
-            self.solve_joint(edge_id);
+            self.solve_joint(edge_id, debug);
         }
     }
+}
+
+#[cfg(feature = "wasm")]
+mod console {
+    use wasm_bindgen::prelude::wasm_bindgen;
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_namespace = console)]
+        pub fn log(s: &str);
+    }
+}
+
+fn debug_log(msg: &str) {
+    #[cfg(feature = "wasm")]
+    console::log(msg);
+    // Route through Python's print so output shows up in Jupyter cells
+    // (Rust's println! writes to the process stdout, which notebooks don't capture).
+    #[cfg(feature = "python")]
+    pyo3::Python::attach(|py| {
+        use pyo3::types::PyAnyMethods;
+        let _ = py.import("builtins").and_then(|b| b.call_method1("print", (msg,)));
+    });
+    #[cfg(not(any(feature = "wasm", feature = "python")))]
+    println!("{}", msg);
 }
 use crate::topology::ops::TopologyOps;
