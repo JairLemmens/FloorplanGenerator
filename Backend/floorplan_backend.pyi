@@ -45,6 +45,81 @@ def mesh_domain(
     """
     ...
 
+def mesh_regions(
+    outer: Sequence[Point2],
+    regions: Sequence[Sequence[Point2]],
+    l_tar: float = 30.0,
+) -> tuple[list[list[float]], list[list[int]]]:
+    """Build a quad mesh from regions that already tile ``outer`` (skips ``segment_domain``).
+
+    Returns ``(vertices, faces)`` like ``mesh_domain``.
+    """
+    ...
+
+# Partition: (vertices, edges, loops, outside, failed, merged) -- edges are (vertex ids, face a, face b)
+# with a < b and b == outside for the domain boundary; loops = {face: [vertex-id loops, largest first]};
+# failed = faces whose boundary could not be chained; merged = {thin face: face it was merged into}.
+PartitionEdge = tuple[list[int], int, int]
+Partition = tuple[list[list[float]], list[PartitionEdge], dict[int, list[list[int]]], int, list[int], dict[int, int]]
+
+def sdf_partition(
+    sdf_ptr: int,
+    k: int,
+    r: int,
+    domain_ptr: int = 0,
+    smoothing: float = 1.0,
+    refine: bool = True,
+    max_move: float = 1.0,
+    simplify: float = 1.5,
+    sharpen: float = 4.0,
+    min_width: float = 3.0,
+) -> Partition:
+    """Joint SDF -> conforming partition (one face per space, shared boundaries).
+
+    ``sdf_ptr``: address of ``k`` contiguous float32 ``(r, r)`` SDF grids (pixel (i, j) at
+    ``(j, i) / (r - 1)``); ``domain_ptr``: optional float32 ``(r, r)`` domain SDF (0 = union).
+    Pixels go to the space with the lowest SDF; faces thinner than ``min_width`` pixels or whose
+    boundary does not close are merged into their longest-border neighbour. Pixel parameters:
+    ``smoothing`` (tracer simplification), ``max_move`` (sub-pixel refinement), ``simplify``
+    (Douglas-Peucker), ``sharpen`` (max chamfer length).
+    """
+    ...
+
+def straighten_partition(
+    vertices: Sequence[Point2],
+    edges: Sequence[PartitionEdge],
+    outside: int,
+    merged: Optional[Mapping[int, int]] = None,
+    domain: Optional[Sequence[Point2]] = None,
+    theta_normal: float = 0.3490658503988659,
+    theta_merge: float = 0.3490658503988659,
+    lth: float = 0.006,
+    reg: float = 0.01,
+    max_move: float = 0.02,
+    wall_weight: float = 4.0,
+    snap_tol: float = 0.01,
+    exact_walls: bool = False,
+) -> Partition:
+    """Straighten every shared boundary into straight sections; junction vertices are shared, so
+    all faces move consistently. Wall sections along an edge of ``domain`` snap onto it; with
+    ``exact_walls`` the wall boundaries are replaced by the exact ``domain`` outline."""
+    ...
+
+def mesh_partition(
+    vertices: Sequence[Point2],
+    edges: Sequence[PartitionEdge],
+    outside: int,
+    scale: float = 1.0,
+    l_tar: float = 30.0,
+    weld_tol: float = 0.0,
+) -> tuple[list[list[float]], list[list[int]]]:
+    """Conforming quad mesh over a partition's faces (weld -> split reflex faces -> mesh_regions).
+
+    Coordinates are multiplied by ``scale`` for meshing (``l_tar``/``weld_tol`` in scaled units);
+    vertices are returned in the partition's units.
+    """
+    ...
+
 class Id:
     index: int
     generation: int

@@ -1,7 +1,10 @@
 pub mod conform;
+pub mod douglas_peucker;
+pub mod extract;
 pub mod geom;
 pub mod layout;
 pub mod mesh;
+pub mod partition;
 pub mod polyline;
 pub mod segment;
 pub mod simplify;
@@ -123,6 +126,146 @@ pub fn quad_pipeline_with_field(
     })
 }
 
+/// Mesh a domain that is already split into regions: skips `segment_domain` and runs
+/// layout -> conform -> mesh -> simplify on the given regions. `outer` is the whole domain
+/// (used for simplification); the regions should tile it.
+pub fn quad_mesh_from_regions(
+    outer: &[Pt2],
+    regions: &[Vec<Pt2>],
+    l_tar: f64,
+) -> Result<QuadMesh, MeshError> {
+    if !l_tar.is_finite() || l_tar <= 0.0 {
+        return Err(MeshError::InvalidTargetLength);
+    }
+    if regions.is_empty() {
+        return Err(MeshError::Pipeline("regions must not be empty".to_string()));
+    }
+    let domain = input_region(outer)?;
+    let regions = regions
+        .iter()
+        .map(|ring| input_region(ring))
+        .collect::<Result<Vec<_>, _>>()?;
+    let scale = domain.scale();
+    let qparams = QParams {
+        l_tar,
+        ..QParams::default()
+    };
+    let patches = layout::build_layout(&regions, &qparams);
+    let (patches, _) = conform::remove_tjunctions(patches, &qparams, scale);
+    let patches = conform::refine_bad_patches(patches, &qparams, scale);
+    let counts = conform::choose_counts(&patches, &qparams, scale);
+    let initial = conform::mesh_layout(&patches, &counts, &qparams, scale);
+    Ok(initial.simplify(&domain, &qparams))
+}
+
+/// Number of reflex corners (interior angle > pi + tol) of a ring in either orientation.
+fn n_reflex(ring: &[Pt2], tol: f64) -> usize {
+    let n = ring.len();
+    let ccw = signed_area2(ring) > 0.0;
+    (0..n)
+        .filter(|&i| {
+            let (p, a, b) = (ring[i], ring[(i + n - 1) % n], ring[(i + 1) % n]);
+            let (a, b) = if ccw { (a, b) } else { (b, a) };
+            let ang = ((a.z - p.z).atan2(a.x - p.x) - (b.z - p.z).atan2(b.x - p.x)).rem_euclid(std::f64::consts::TAU);
+            ang > std::f64::consts::PI + tol
+        })
+        .count()
+}
+
+/// Merge region vertices closer than `tol`, consistently over all regions (vertices on the outer
+/// boundary are taken first, so they only merge with each other and never move off it): tiny
+/// edges / steps disappear while shared edges stay identical. Drops repeats, spikes and rings that
+/// become degenerate.
+pub fn weld_regions(regions: &[Vec<Pt2>], outer: &[Pt2], tol: f64) -> Vec<Vec<Pt2>> {
+    if tol <= 0.0 {
+        return regions.to_vec();
+    }
+    let mut reps: Vec<Pt2> = outer.to_vec();
+    let snap = |p: Pt2, reps: &mut Vec<Pt2>| -> Pt2 {
+        let best = reps
+            .iter()
+            .map(|&q| polyline::distance(p, q))
+            .enumerate()
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        match best {
+            Some((j, d)) if d < tol => reps[j],
+            _ => {
+                reps.push(p);
+                p
+            }
+        }
+    };
+    let n = outer.len();
+    let on_boundary = |p: Pt2| (0..n).any(|i| polyline::point_segment_distance(p, outer[i], outer[(i + 1) % n]) < 1e-6 * tol);
+    for r in regions {
+        for &p in r {
+            if on_boundary(p) {
+                snap(p, &mut reps);
+            }
+        }
+    }
+    let same = |a: Pt2, b: Pt2| a.x == b.x && a.z == b.z;
+    let mut out = Vec::new();
+    for r in regions {
+        let mut q: Vec<Pt2> = r.iter().map(|&p| snap(p, &mut reps)).collect();
+        'clean: while q.len() >= 3 {
+            for i in 0..q.len() {
+                let m = q.len();
+                let (a, b, c) = (q[(i + m - 1) % m], q[i], q[(i + 1) % m]);
+                if same(a, b) || same(a, c) {
+                    q.remove(i);
+                    continue 'clean;
+                }
+            }
+            break;
+        }
+        if q.len() >= 3 && signed_area2(&q).abs() > tol * tol {
+            out.push(q);
+        }
+    }
+    out
+}
+
+/// Regions with reflex corners are split by `segment_domain` (the patch layout needs regions
+/// without reflex corners); regions that cannot be segmented are kept as they are.
+pub fn finish_regions(regions: Vec<Vec<Pt2>>) -> Vec<Vec<Pt2>> {
+    let tol = 15f64.to_radians();
+    regions
+        .into_iter()
+        .flat_map(|r| {
+            if n_reflex(&r, tol) == 0 {
+                return vec![r];
+            }
+            match segment_domain(&r, None) {
+                Ok(parts) => parts.into_iter().map(|g| g.outer).collect(),
+                Err(_) => vec![r],
+            }
+        })
+        .collect()
+}
+
+/// Quad mesh of a partition (e.g. from `Partition::from_sdfs` + `straighten`): its faces become the
+/// regions and its outer boundary the domain. Coordinates are multiplied by `scale` before meshing
+/// (`l_tar` and `weld_tol` are in scaled units); the mesh is returned in scaled units. Pipeline:
+/// weld (tol) -> split regions with reflex corners (`finish_regions`) -> weld -> `quad_mesh_from_regions`.
+pub fn quad_mesh_from_partition(
+    part: &partition::Partition,
+    scale: f64,
+    l_tar: f64,
+    weld_tol: f64,
+) -> Result<QuadMesh, MeshError> {
+    let to_pts = |ring: &[[f64; 2]]| ring.iter().map(|p| Pt2::new(p[0] * scale, p[1] * scale)).collect::<Vec<_>>();
+    let outer = to_pts(
+        &part
+            .domain_polygon()
+            .ok_or_else(|| MeshError::Pipeline("partition has no outer boundary".to_string()))?,
+    );
+    let regions: Vec<_> = part.polygons().iter().map(|(_, p)| to_pts(p)).collect();
+    let regions = weld_regions(&regions, &outer, weld_tol);
+    let regions = weld_regions(&finish_regions(regions), &outer, weld_tol);
+    quad_mesh_from_regions(&outer, &regions, l_tar)
+}
+
 pub fn mesh_domain(outer: &[Pt2], holes: &[Vec<Pt2>]) -> Result<QuadMesh, MeshError> {
     if !holes.is_empty() {
         return Err(MeshError::UnsupportedHoles);
@@ -153,3 +296,23 @@ pub fn signed_quad_area(mesh: &QuadMesh, q: [Id; 4]) -> f64 {
         * 0.5
 }
 use crate::topology::ops::QuadMeshOps;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topology::ops::TopologyOps;
+
+    #[test]
+    fn mesh_from_regions_covers_two_rectangles() {
+        let pts = |v: &[[f64; 2]]| v.iter().map(|&[x, y]| Pt2::new(x, y)).collect::<Vec<_>>();
+        let outer = pts(&[[0.0, 0.0], [120.0, 0.0], [120.0, 80.0], [0.0, 80.0]]);
+        let regions = vec![
+            pts(&[[0.0, 0.0], [60.0, 0.0], [60.0, 80.0], [0.0, 80.0]]),
+            pts(&[[60.0, 0.0], [120.0, 0.0], [120.0, 80.0], [60.0, 80.0]]),
+        ];
+        let mesh = quad_mesh_from_regions(&outer, &regions, 20.0).unwrap();
+        let area: f64 = mesh.faces().map(|(_, q)| signed_quad_area(&mesh, q.to_vec().try_into().unwrap()).abs()).sum();
+        assert!(mesh.faces().count() > 0);
+        assert!((area - 9600.0).abs() < 1e-6 * 9600.0, "area {area}");
+    }
+}
