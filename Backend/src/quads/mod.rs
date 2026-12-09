@@ -27,6 +27,7 @@ pub enum MeshError {
     InvalidTargetLength,
     InvalidFieldSamples(String),
     UnsupportedHoles,
+    Pipeline(String),
 }
 
 impl std::fmt::Display for MeshError {
@@ -39,6 +40,7 @@ impl std::fmt::Display for MeshError {
             Self::InvalidTargetLength => "l_tar must be finite and greater than zero",
             Self::InvalidFieldSamples(message) => message,
             Self::UnsupportedHoles => "the parity pipeline currently accepts an exterior ring only",
+            Self::Pipeline(message) => message,
         })
     }
 }
@@ -132,17 +134,17 @@ pub fn quad_mesh_from_regions(
         .iter()
         .map(|ring| input_region(ring))
         .collect::<Result<Vec<_>, _>>()?;
-    let scale = domain.scale();
+    let tol = EPS * domain.scale();
     let qparams = QParams {
         l_tar,
         ..QParams::default()
     };
-    let patches = layout::build_layout(&regions, &qparams);
-    let (patches, _) = conform::remove_tjunctions(patches, &qparams, scale);
-    let patches = conform::refine_bad_patches(patches, &qparams, scale);
-    let counts = conform::choose_counts(&patches, &qparams, scale);
-    let initial = conform::mesh_layout(&patches, &counts, &qparams, scale);
-    Ok(initial.simplify(&domain, &qparams))
+    let patches = layout::build_layout(&regions, &qparams, tol);
+    let patches = conform::remove_tjunctions(patches, &qparams, tol);
+    let patches = conform::refine_bad_patches(patches, &qparams, tol);
+    let counts = conform::choose_counts(&patches, &qparams, tol);
+    let initial = conform::mesh_layout(&patches, &counts, tol);
+    Ok(simplify::simplify(initial, &domain, &qparams, tol).to_mesh())
 }
 
 /// Number of reflex corners (interior angle > pi + tol) of a ring in either orientation.
@@ -295,7 +297,7 @@ pub fn signed_quad_area(mesh: &QuadMesh, q: [Id; 4]) -> f64 {
         .sum::<f64>()
         * 0.5
 }
-use crate::topology::ops::QuadMeshOps;
+
 
 #[cfg(test)]
 mod tests {
