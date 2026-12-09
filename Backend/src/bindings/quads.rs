@@ -125,9 +125,11 @@ pub fn sdf_partition(
 /// sections; shared vertices move once, so all faces stay conforming. `domain`: optional outer
 /// polygon whose edges wall sections snap onto; with `exact_walls` the wall boundaries are replaced
 /// by the exact domain outline (the partition then covers exactly the domain). Angles in radians. Returns the same tuple as
-/// `sdf_partition`.
+/// `sdf_partition`. Optional (off by default): `kink_angle` (one threshold: bends below it are straightened -- it sets
+/// theta_normal, theta_merge and the chain angle), chains through junctions (`chain_tol`, `through_weight`), the
+/// 90-degree frame (`theta90`, `ext`) and short off-frame sections (`collapse`); see `StraightenParams`.
 #[pyfunction]
-#[pyo3(signature = (vertices, edges, outside, merged=None, domain=None, theta_normal=0.3490658503988659, theta_merge=0.3490658503988659, lth=0.006, reg=0.01, max_move=0.02, wall_weight=4.0, snap_tol=0.01, exact_walls=false))]
+#[pyo3(signature = (vertices, edges, outside, merged=None, domain=None, theta_normal=0.3490658503988659, theta_merge=0.3490658503988659, lth=0.006, reg=0.01, max_move=0.02, wall_weight=4.0, snap_tol=0.01, exact_walls=false, kink_angle=None, chain_tol=0.0, through_weight=1.0, theta90=0.0, ext=0.0, collapse=0.0))]
 #[allow(clippy::too_many_arguments)]
 pub fn straighten_partition(
     vertices: Vec<[f64; 2]>,
@@ -143,9 +145,33 @@ pub fn straighten_partition(
     wall_weight: f64,
     snap_tol: f64,
     exact_walls: bool,
+    kink_angle: Option<f64>,
+    chain_tol: f64,
+    through_weight: f64,
+    theta90: f64,
+    ext: f64,
+    collapse: f64,
 ) -> PyResult<PyPartition> {
     let part = partition_from_py(vertices, edges, outside, merged)?;
-    let params = StraightenParams { theta_normal, theta_merge, lth, reg, max_move, wall_weight, snap_tol, exact_walls };
+    let mut params = StraightenParams {
+        theta_normal,
+        theta_merge,
+        lth,
+        reg,
+        max_move,
+        wall_weight,
+        snap_tol,
+        exact_walls,
+        chain_theta: 0.0,
+        chain_tol,
+        through_weight,
+        theta90,
+        ext,
+        collapse,
+    };
+    if let Some(k) = kink_angle {
+        params = params.with_kink_angle(k);
+    }
     Ok(partition_to_py(part.straighten(domain.as_deref(), &params)))
 }
 

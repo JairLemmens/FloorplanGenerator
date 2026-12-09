@@ -99,10 +99,25 @@ def straighten_partition(
     wall_weight: float = 4.0,
     snap_tol: float = 0.01,
     exact_walls: bool = False,
+    kink_angle: Optional[float] = None,
+    chain_tol: float = 0.0,
+    through_weight: float = 1.0,
+    theta90: float = 0.0,
+    ext: float = 0.0,
+    collapse: float = 0.0,
 ) -> Partition:
     """Straighten every shared boundary into straight sections; junction vertices are shared, so
     all faces move consistently. Wall sections along an edge of ``domain`` snap onto it; with
-    ``exact_walls`` the wall boundaries are replaced by the exact ``domain`` outline."""
+    ``exact_walls`` the wall boundaries are replaced by the exact ``domain`` outline.
+
+    Optional, off by default (angles in radians, lengths in coordinate units):
+    ``kink_angle``: one threshold between noise and deliberate bends (sets theta_normal, theta_merge
+    and the chain angle); ``chain_tol``: end sections continuing each other at a junction (angle <
+    kink_angle, lines within chain_tol) share one line; ``through_weight``: weight of such a chain
+    at the junctions it passes through; ``theta90``: interior lines within this angle of the plan's
+    90-degree frame take the frame direction; ``ext``: snapped lines within ext of the parallel line
+    through an outline vertex move onto it; ``collapse``: short off-frame interior sections are
+    removed (the neighbouring lines meet instead)."""
     ...
 
 def mesh_partition(

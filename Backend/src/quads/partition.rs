@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::douglas_peucker::dp_keep;
 use super::extract::{Mask256, trace_boundaries};
+use super::union_find::UnionFind;
 
 pub type P2 = [f64; 2];
 
@@ -88,6 +89,26 @@ pub struct StraightenParams {
     /// with a domain: replace every wall boundary by the exact domain outline afterwards
     /// (`Partition::with_exact_walls`), so the partition covers exactly the domain
     pub exact_walls: bool,
+    /// chains (0 = off; needs chain_tol > 0 too): at a junction, end sections of two interior
+    /// boundaries whose directions differ by less than this (radians) and whose lines lie within
+    /// chain_tol of each other continue each other; linked sections (through any number of
+    /// junctions) share one line (length-weighted mean direction through their weighted centre)
+    pub chain_theta: f64,
+    /// max offset (coordinate units) between two chained sections' lines
+    pub chain_tol: f64,
+    /// at a junction a chain passes through, the chain's line gets this weight (1 = no change), so
+    /// the junction stays on the through-wall and the stem meets it
+    pub through_weight: f64,
+    /// with a domain: interior lines within this angle (radians) of the plan's 90-degree frame
+    /// (`frame_dirs`) take the frame direction (0 = off)
+    pub theta90: f64,
+    /// with theta90: a frame-snapped line within this distance of the parallel line through a domain
+    /// vertex moves onto it (0 = off)
+    pub ext: f64,
+    /// with a domain: an interior section shorter than this that is off the frame is removed --
+    /// between two sections at least 20 degrees apart (the corner goes to where they meet), or at a
+    /// boundary end (the next section reaches the junction); 0 = off
+    pub collapse: f64,
 }
 
 impl Default for StraightenParams {
@@ -101,7 +122,24 @@ impl Default for StraightenParams {
             wall_weight: 4.0,
             snap_tol: 0.01,
             exact_walls: false,
+            chain_theta: 0.0,
+            chain_tol: 0.0,
+            through_weight: 1.0,
+            theta90: 0.0,
+            ext: 0.0,
+            collapse: 0.0,
         }
+    }
+}
+
+impl StraightenParams {
+    /// One threshold between noise and deliberate bends: bends below `kink` are straightened
+    /// (theta_normal, theta_merge and chain_theta), bends at or above it are kept.
+    pub fn with_kink_angle(mut self, kink: f64) -> Self {
+        self.theta_normal = kink;
+        self.theta_merge = kink;
+        self.chain_theta = kink;
+        self
     }
 }
 
@@ -819,6 +857,221 @@ fn ls_point(lines: &[(P2, P2, f64)], x0: P2, reg: f64) -> P2 {
     solve2(a, b, c, r)
 }
 
+/// A straight section of a boundary: its segments (indices into the boundary's points), its line
+/// (point c, unit direction d), weight w, fitted length, and its chain (if linked to others).
+#[derive(Clone, Debug)]
+struct Section {
+    segs: Vec<usize>,
+    c: P2,
+    d: P2,
+    w: f64,
+    len: f64,
+    group: Option<usize>,
+}
+
+#[inline]
+fn dir_angle(d: P2) -> f64 {
+    d[1].atan2(d[0])
+}
+
+/// `d` or `-d`, whichever points along `like`.
+#[inline]
+fn oriented(d: P2, like: P2) -> P2 {
+    if dot(d, like) >= 0.0 { d } else { [-d[0], -d[1]] }
+}
+
+/// Length-weighted centre of the given sections.
+fn weighted_centre(sections: &[Vec<Section>], xs: &[(usize, usize)]) -> P2 {
+    let (mut lw, mut cx, mut cy) = (0.0, 0.0, 0.0);
+    for &(e, s) in xs {
+        let sc = &sections[e][s];
+        let l = sc.len.max(1e-12);
+        lw += l;
+        cx += l * sc.c[0];
+        cy += l * sc.c[1];
+    }
+    [cx / lw, cy / lw]
+}
+
+/// The plan's orthogonal frame: the length-weighted dominant direction of the ring's edges modulo
+/// 90 degrees (angles averaged as 4 theta), and that + 90 degrees.
+pub fn frame_dirs(ring: &[P2]) -> [f64; 2] {
+    let (mut s, mut c) = (0.0, 0.0);
+    for i in 0..ring.len() {
+        let e = sub(ring[(i + 1) % ring.len()], ring[i]);
+        let (l, a) = (norm(e), dir_angle(e));
+        s += l * (4.0 * a).sin();
+        c += l * (4.0 * a).cos();
+    }
+    let a0 = (s.atan2(c) / 4.0).rem_euclid(std::f64::consts::FRAC_PI_2);
+    [a0, a0 + std::f64::consts::FRAC_PI_2]
+}
+
+/// Chains: at every junction, the end sections of interior open boundaries that continue each
+/// other (directions within `theta`, lines within `tol` of each other) are paired, closest angle
+/// first, each end at most once per junction. Linked sections get one line: the length-weighted mean
+/// direction (as 2 theta) through their length-weighted centre; `group` marks the chain.
+fn link_chains(edges: &[PartitionEdge], sections: &mut [Vec<Section>], outside: usize, theta: f64, tol: f64) {
+    let mut base = Vec::with_capacity(sections.len());
+    let mut total = 0;
+    for secs in sections.iter() {
+        base.push(total);
+        total += secs.len();
+    }
+    let mut at: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    for (ei, (e, secs)) in edges.iter().zip(sections.iter()).enumerate() {
+        let (first, last) = (e.verts[0], *e.verts.last().unwrap());
+        if first == last || secs.is_empty() || e.faces.contains(&outside) {
+            continue;
+        }
+        at.entry(first).or_default().push((ei, 0));
+        at.entry(last).or_default().push((ei, secs.len() - 1));
+    }
+    let mut uf = UnionFind::new(total);
+    for xs in at.values() {
+        let mut cand: Vec<(f64, usize, usize)> = Vec::new();
+        for i in 0..xs.len() {
+            for j in i + 1..xs.len() {
+                let (a, b) = (&sections[xs[i].0][xs[i].1], &sections[xs[j].0][xs[j].1]);
+                let da = angdiff(dir_angle(a.d), dir_angle(b.d));
+                if da >= theta {
+                    continue;
+                }
+                if dot(sub(b.c, a.c), [-a.d[1], a.d[0]]).abs() < tol {
+                    cand.push((da, i, j));
+                }
+            }
+        }
+        cand.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        let mut used = vec![false; xs.len()];
+        for &(_, i, j) in &cand {
+            if used[i] || used[j] {
+                continue;
+            }
+            used[i] = true;
+            used[j] = true;
+            uf.join(base[xs[i].0] + xs[i].1, base[xs[j].0] + xs[j].1);
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    for (ei, secs) in sections.iter().enumerate() {
+        for si in 0..secs.len() {
+            groups.entry(uf.find(base[ei] + si)).or_default().push((ei, si));
+        }
+    }
+    for (root, xs) in groups {
+        if xs.len() < 2 {
+            continue;
+        }
+        let (mut s2, mut c2) = (0.0, 0.0);
+        for &(e, s) in &xs {
+            let sc = &sections[e][s];
+            let (l, a) = (sc.len.max(1e-12), dir_angle(sc.d));
+            s2 += l * (2.0 * a).sin();
+            c2 += l * (2.0 * a).cos();
+        }
+        let a2 = s2.atan2(c2) / 2.0;
+        let d = [a2.cos(), a2.sin()];
+        let c = weighted_centre(sections, &xs);
+        for &(e, s) in &xs {
+            let sc = &mut sections[e][s];
+            sc.d = oriented(d, sc.d);
+            sc.c = c;
+            sc.group = Some(root);
+        }
+    }
+}
+
+/// Every interior line (a chain, or a single section) within `theta90` of the frame `fd` takes the
+/// frame direction through its length-weighted centre; with `ext` > 0 it then moves onto the
+/// parallel line through the nearest domain vertex if that is within `ext`.
+fn snap_to_frame(
+    edges: &[PartitionEdge],
+    sections: &mut [Vec<Section>],
+    outside: usize,
+    dom: &[P2],
+    fd: [f64; 2],
+    theta90: f64,
+    ext: f64,
+) {
+    let fv = [[fd[0].cos(), fd[0].sin()], [fd[1].cos(), fd[1].sin()]];
+    let mut units: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut chains: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    for (ei, (e, secs)) in edges.iter().zip(sections.iter()).enumerate() {
+        if e.faces.contains(&outside) {
+            continue;
+        }
+        for (si, sc) in secs.iter().enumerate() {
+            match sc.group {
+                Some(g) => chains.entry(g).or_default().push((ei, si)),
+                None => units.push(vec![(ei, si)]),
+            }
+        }
+    }
+    units.extend(chains.into_values());
+    for xs in units {
+        let a = dir_angle(sections[xs[0].0][xs[0].1].d).rem_euclid(std::f64::consts::PI);
+        let k = if angdiff(a, fd[1]) < angdiff(a, fd[0]) { 1 } else { 0 };
+        if angdiff(a, fd[k]) > theta90 {
+            continue;
+        }
+        let mut c = weighted_centre(sections, &xs);
+        if ext > 0.0 {
+            let n = [-fv[k][1], fv[k][0]];
+            let o = dot(c, n);
+            let mut best = (f64::INFINITY, 0.0);
+            for &q in dom {
+                let off = dot(q, n);
+                if (off - o).abs() < best.0 {
+                    best = ((off - o).abs(), off - o);
+                }
+            }
+            if best.0 < ext {
+                c = [c[0] + best.1 * n[0], c[1] + best.1 * n[1]];
+            }
+        }
+        for &(e, s) in &xs {
+            let sc = &mut sections[e][s];
+            sc.d = oriented(fv[k], sc.d);
+            sc.c = c;
+        }
+    }
+}
+
+/// On interior open boundaries, removes sections shorter than `collapse` that are off the frame
+/// (by 0.5 degrees or more) and not part of a chain: one between two sections at least 20 degrees
+/// apart joins the previous section (the corner goes to where the neighbours meet), one at a
+/// boundary end joins its neighbour (whose line then reaches the junction). A short section
+/// between near-parallel ones (a step) stays.
+fn collapse_sections(edges: &[PartitionEdge], sections: &mut [Vec<Section>], outside: usize, fd: [f64; 2], collapse: f64) {
+    let aligned = |d: P2| fd.iter().map(|&f| angdiff(dir_angle(d), f)).fold(f64::INFINITY, f64::min) < 0.5f64.to_radians();
+    for (e, secs) in edges.iter().zip(sections.iter_mut()) {
+        if e.faces.contains(&outside) || e.verts[0] == *e.verts.last().unwrap() {
+            continue;
+        }
+        while secs.len() > 1 {
+            let n = secs.len();
+            let hit = (0..n).find(|&si| {
+                let sc = &secs[si];
+                if sc.len >= collapse || aligned(sc.d) || sc.group.is_some() {
+                    return false;
+                }
+                si == 0 || si == n - 1 || angdiff(dir_angle(secs[si - 1].d), dir_angle(secs[si + 1].d)) >= 20f64.to_radians()
+            });
+            let Some(si) = hit else { break };
+            let sc = secs.remove(si);
+            if si == 0 {
+                let mut s = sc.segs;
+                s.append(&mut secs[0].segs);
+                secs[0].segs = s;
+            } else {
+                // middle: joins the previous section; last: the previous section becomes the last
+                secs[si - 1].segs.extend(sc.segs);
+            }
+        }
+    }
+}
+
 impl Partition {
     /// Straighten every shared boundary into straight sections, keeping the partition conforming.
     ///
@@ -867,9 +1120,8 @@ impl Partition {
             }
             best
         };
-        // 1. sections and their lines per boundary: (segments, point, direction, weight)
-        type Section = (Vec<usize>, P2, P2, f64);
-        let sections: Vec<Vec<Section>> = self
+        // 1. sections and their lines per boundary
+        let mut sections: Vec<Vec<Section>> = self
             .edges
             .iter()
             .map(|e| {
@@ -884,30 +1136,51 @@ impl Partition {
                         if let Some((a, u)) = if wall { snap(&pts, &cl, d) } else { None } {
                             (c, d, w) = (a, u, p.wall_weight);
                         }
-                        (cl, c, d, w)
+                        Section { segs: cl, c, d, w, len: l, group: None }
                     })
                     .collect()
             })
             .collect();
+        // 1b. chains through junctions, the 90-degree frame, short off-frame sections (all off by default)
+        if p.chain_theta > 0.0 && p.chain_tol > 0.0 {
+            link_chains(&self.edges, &mut sections, self.outside, p.chain_theta, p.chain_tol);
+        }
+        if let Some(dom) = domain.filter(|d| d.len() >= 3) {
+            let fd = frame_dirs(dom);
+            if p.theta90 > 0.0 {
+                snap_to_frame(&self.edges, &mut sections, self.outside, dom, fd, p.theta90, p.ext);
+            }
+            if p.collapse > 0.0 {
+                collapse_sections(&self.edges, &mut sections, self.outside, fd, p.collapse);
+            }
+        }
         let place = |lines: &[(P2, P2, f64)], x0: P2| {
             let x = ls_point(lines, x0, p.reg);
             let d = sub(x, x0);
             let nd = norm(d);
             if nd > p.max_move { [x0[0] + d[0] / nd * p.max_move, x0[1] + d[1] / nd * p.max_move] } else { x }
         };
-        // 2. junctions / boundary ends: all incident end sections
-        let mut node_lines: BTreeMap<usize, Vec<(P2, P2, f64)>> = BTreeMap::new();
+        // 2. junctions / boundary ends: all incident end sections; a chain passing through the
+        //    junction (two of its sections end here) weighs through_weight
+        let mut node_lines: BTreeMap<usize, Vec<(P2, P2, f64, Option<usize>)>> = BTreeMap::new();
         for (e, secs) in self.edges.iter().zip(&sections) {
             let (first, last) = (e.verts[0], *e.verts.last().unwrap());
             if first == last || secs.is_empty() {
                 continue;
             }
             let (s0, s1) = (&secs[0], secs.last().unwrap());
-            node_lines.entry(first).or_default().push((s0.1, s0.2, s0.3));
-            node_lines.entry(last).or_default().push((s1.1, s1.2, s1.3));
+            node_lines.entry(first).or_default().push((s0.c, s0.d, s0.w, s0.group));
+            node_lines.entry(last).or_default().push((s1.c, s1.d, s1.w, s1.group));
         }
-        for (&v, lines) in &node_lines {
-            verts[v] = place(lines, self.vertices[v]);
+        for (&v, ls) in &node_lines {
+            let lines: Vec<(P2, P2, f64)> = ls
+                .iter()
+                .map(|&(c, d, w, g)| {
+                    let through = g.is_some_and(|g| ls.iter().filter(|x| x.3 == Some(g)).count() >= 2);
+                    (c, d, if through { w * p.through_weight } else { w })
+                })
+                .collect();
+            verts[v] = place(&lines, self.vertices[v]);
         }
         // 3. corners inside boundaries -> new vertices (each belongs to exactly one boundary)
         let mut edges = Vec::with_capacity(self.edges.len());
@@ -923,8 +1196,8 @@ impl Partition {
             let mut corners = Vec::with_capacity(ncorner);
             for kk in 0..ncorner {
                 let (a, b) = (&secs[kk], &secs[(kk + 1) % secs.len()]);
-                let vi = ids[(a.0.last().unwrap() + 1) % n];
-                let x = place(&[(a.1, a.2, a.3.max(1e-3)), (b.1, b.2, b.3.max(1e-3))], self.vertices[vi]);
+                let vi = ids[(a.segs.last().unwrap() + 1) % n];
+                let x = place(&[(a.c, a.d, a.w.max(1e-3)), (b.c, b.d, b.w.max(1e-3))], self.vertices[vi]);
                 corners.push(verts.len());
                 verts.push(x);
             }
@@ -1128,5 +1401,122 @@ mod tests {
         }
         let total: f64 = st.polygons().iter().map(|(_, p)| signed_area(p)).sum();
         assert!((total - 0.8 * 0.6).abs() < 0.01, "faces tile the union: {total}");
+    }
+
+    const SQUARE: [P2; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+
+    fn hand_partition(vertices: &[P2], edges: &[(&[usize], usize, usize)], outside: usize) -> Partition {
+        let edges = edges.iter().map(|&(v, a, b)| PartitionEdge { verts: v.to_vec(), faces: [a, b] }).collect();
+        let part = Partition::new(vertices.to_vec(), edges, outside, BTreeMap::new());
+        assert!(part.failed.is_empty());
+        part
+    }
+
+    /// The unit square split by one interior wall from (xb, 0) to (xt, 1).
+    fn split_square(xb: f64, xt: f64) -> Partition {
+        let v = [[0.0, 0.0], [xb, 0.0], [1.0, 0.0], [1.0, 1.0], [xt, 1.0], [0.0, 1.0]];
+        hand_partition(&v, &[(&[4, 5, 0, 1], 0, 2), (&[1, 2, 3, 4], 1, 2), (&[1, 4], 0, 1)], 2)
+    }
+
+    fn method() -> StraightenParams {
+        StraightenParams {
+            max_move: 0.1,
+            chain_tol: 0.004,
+            through_weight: 20.0,
+            theta90: 12f64.to_radians(),
+            ext: 0.004,
+            collapse: 0.02,
+            ..StraightenParams::default()
+        }
+        .with_kink_angle(25f64.to_radians())
+    }
+
+    #[test]
+    fn frame_dirs_of_a_rotated_rectangle() {
+        let a = 0.3f64;
+        let (c, s) = (a.cos(), a.sin());
+        let ring: Vec<P2> = [[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 1.0]].iter().map(|p| [c * p[0] - s * p[1], s * p[0] + c * p[1]]).collect();
+        let fd = frame_dirs(&ring);
+        assert!((fd[0] - a).abs() < 1e-12 && (fd[1] - a - std::f64::consts::FRAC_PI_2).abs() < 1e-12, "{fd:?}");
+    }
+
+    #[test]
+    fn new_options_off_change_nothing() {
+        let part = split_square(0.45, 0.55);
+        let p = StraightenParams { max_move: 0.1, ..StraightenParams::default() };
+        let a = part.straighten(Some(&SQUARE), &p);
+        let b = part.straighten(Some(&SQUARE), &StraightenParams { chain_tol: 0.004, ext: 0.004, through_weight: 20.0, ..p.clone() });
+        assert_eq!(a.vertices, b.vertices, "chain_tol / ext / through_weight alone do nothing");
+        assert_eq!(a.edges, b.edges);
+    }
+
+    #[test]
+    fn near_frame_wall_snaps_and_slanted_wall_stays() {
+        let wall_x = |st: &Partition| {
+            let e = st.edges.iter().find(|e| e.faces == [0, 1]).unwrap();
+            (st.vertices[e.verts[0]][0], st.vertices[*e.verts.last().unwrap()][0])
+        };
+        // 5.7 degrees off vertical: snapped onto the frame through its centre (x = 0.5)
+        let (b, t) = wall_x(&split_square(0.45, 0.55).straighten(Some(&SQUARE), &method()));
+        assert!((b - 0.5).abs() < 1e-3 && (t - 0.5).abs() < 1e-3, "vertical at x = 0.5: {b} {t}");
+        // the same wall without theta90 stays slanted
+        let p = StraightenParams { theta90: 0.0, ..method() };
+        let (b, t) = wall_x(&split_square(0.45, 0.55).straighten(Some(&SQUARE), &p));
+        assert!(t - b > 0.09, "theta90 = 0 keeps the slant: {b} {t}");
+        // 31 degrees off vertical (a deliberate slant): kept
+        let (b, t) = wall_x(&split_square(0.35, 0.95).straighten(Some(&SQUARE), &StraightenParams { max_move: 0.02, ..method() }));
+        assert!(t - b > 0.55, "slanted wall kept: {b} {t}");
+    }
+
+    #[test]
+    fn ext_moves_a_snapped_wall_onto_an_outline_vertex_line() {
+        // an L-shaped outline with a vertex at x = 0.6; the interior wall sits at x = 0.597
+        let dom: [P2; 6] = [[0.0, 0.0], [1.0, 0.0], [1.0, 0.6], [0.6, 0.6], [0.6, 1.0], [0.0, 1.0]];
+        let v = [[0.0, 0.0], [0.597, 0.0], [1.0, 0.0], [1.0, 0.6], [0.6, 0.6], [0.6, 1.0], [0.597, 1.0], [0.0, 1.0]];
+        let part = hand_partition(&v, &[(&[6, 7, 0, 1], 0, 2), (&[1, 2, 3, 4, 5, 6], 1, 2), (&[1, 6], 0, 1)], 2);
+        let st = part.straighten(Some(&dom), &method());
+        let e = st.edges.iter().find(|e| e.faces == [0, 1]).unwrap();
+        for &v in &e.verts {
+            assert!((st.vertices[v][0] - 0.6).abs() < 1e-3, "on the outline vertex line: {:?}", st.vertices[v]);
+        }
+    }
+
+    #[test]
+    fn chain_keeps_a_wall_straight_through_a_junction() {
+        // a near-horizontal wall split by the junction of a stem; its halves differ by 0.17 degrees
+        // (lines 0.75 mm apart at the other half's centre, within chain_tol)
+        let v = [[0.0, 0.0], [1.0, 0.0], [1.0, 0.4995], [1.0, 1.0], [0.5, 1.0], [0.0, 1.0], [0.0, 0.5], [0.5, 0.499]];
+        let part = hand_partition(
+            &v,
+            &[(&[6, 0, 1, 2], 0, 3), (&[2, 3, 4], 2, 3), (&[4, 5, 6], 1, 3), (&[6, 7], 0, 1), (&[7, 2], 0, 2), (&[7, 4], 1, 2)],
+            3,
+        );
+        // distance of the junction from the line through the wall's two ends
+        let off = |st: &Partition| {
+            let (l, j, r) = (st.vertices[6], st.vertices[7], st.vertices[2]);
+            let d = sub(r, l);
+            (d[0] * (j[1] - l[1]) - d[1] * (j[0] - l[0])).abs() / norm(d)
+        };
+        let p = StraightenParams { theta90: 0.0, collapse: 0.0, ..method() };
+        let o = off(&part.straighten(Some(&SQUARE), &p));
+        assert!(o < 1e-4, "one straight wall through the junction: {o}");
+        let o = off(&part.straighten(Some(&SQUARE), &StraightenParams { chain_tol: 0.0, ..p }));
+        assert!(o > 5e-4, "without chains the junction keeps its kink: {o}");
+    }
+
+    #[test]
+    fn collapse_squares_a_cut_corner_but_keeps_a_step() {
+        // vertical, a 1.1 cm-ish 45-degree piece, then horizontal: the piece goes, one right-angle corner
+        let v = [[0.0, 0.0], [0.5, 0.0], [1.0, 0.0], [1.0, 0.608], [1.0, 1.0], [0.0, 1.0], [0.5, 0.6], [0.508, 0.608]];
+        let part = hand_partition(&v, &[(&[1, 2, 3], 1, 2), (&[3, 4, 5, 0, 1], 0, 2), (&[1, 6, 7, 3], 0, 1)], 2);
+        let inner = |st: &Partition| st.edges.iter().find(|e| e.faces == [0, 1]).unwrap().verts.iter().map(|&v| st.vertices[v]).collect::<Vec<_>>();
+        let pts = inner(&part.straighten(Some(&SQUARE), &method()));
+        assert_eq!(pts.len(), 3, "two sections: {pts:?}");
+        assert!(norm(sub(pts[1], [0.5, 0.608])) < 1e-3, "square corner: {pts:?}");
+        assert_eq!(inner(&part.straighten(Some(&SQUARE), &StraightenParams { collapse: 0.0, ..method() })).len(), 4);
+        // the same piece between two parallel verticals is a step: it stays
+        let v = [[0.0, 0.0], [0.5, 0.0], [1.0, 0.0], [1.0, 1.0], [0.508, 1.0], [0.0, 1.0], [0.5, 0.6], [0.508, 0.608]];
+        let part = hand_partition(&v, &[(&[1, 2, 3, 4], 1, 2), (&[4, 5, 0, 1], 0, 2), (&[1, 6, 7, 4], 0, 1)], 2);
+        assert_eq!(inner(&part.straighten(Some(&SQUARE), &method())).len(), 4, "step kept");
     }
 }
