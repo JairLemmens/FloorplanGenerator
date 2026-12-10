@@ -204,3 +204,23 @@ fn v3_model_with_assets_loads_with_the_same_patterns() {
         assert_eq!(a.links, b.links);
     }
 }
+
+#[test]
+fn metres_give_the_same_layout() {
+    // The template is in metres since 2026-12-10 (1 cell = 32 template units = 1.2 m); the fixture
+    // case is in template units. Scaling the room, windows, l_tar and tolerance by 0.0375 must not
+    // change the mesh or the layout.
+    const S: f64 = 0.0375;
+    let case = read("case.json");
+    let model = WfcModel::from_path(&format!("{DIR}/WFC_template_v3.json")).unwrap();
+    let units = params(&case);
+    let scale = |p: &Vec<Pt2>| p.iter().map(|q| Pt2::new(q.x * S, q.z * S)).collect::<Vec<_>>();
+    let metres = LayoutParams { windows: units.windows.iter().map(scale).collect(), tolerance: units.tolerance * S, ..units.clone() };
+    let polygon = pts(&case["polygon"]);
+    let l_tar = case["l_tar"].as_f64().unwrap();
+    let (mesh_u, layout_u) = layout_domain(&polygon, l_tar, &model, &units).unwrap();
+    let (mesh_m, layout_m) = layout_domain(&scale(&polygon), l_tar * S, &model, &metres).unwrap();
+    assert_eq!(mesh_u.face_count(), mesh_m.face_count());
+    assert_eq!(layout_u.tiles, layout_m.tiles);
+    assert_eq!(layout_u.rotations, layout_m.rotations);
+}

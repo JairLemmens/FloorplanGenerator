@@ -12,6 +12,10 @@
 # Inputs (unchanged from TRAINING): sampleMesh, JSONPath, Train, modulePoints, moduleTypes,
 # blockNames, blockCategories, types, Tolerance, WindowLines. The model is written next to
 # JSONPath with a "_v3" suffix, so the version 2 model is never overwritten.
+#
+# Units: everything is written in the Rhino document's units (the template is in metres, one
+# cell = 1.2 m). The model records them as "units" and the sample's median edge as "cell_size";
+# lay out rooms in the same units with a grid near cell_size.
 
 import Rhino
 import Rhino.Geometry as rg
@@ -183,7 +187,8 @@ PALETTES = {
     "Washtable_small": [(246, 246, 246), (200, 220, 232), (150, 152, 162)],
 }
 DEFAULT_PALETTE = [(220, 220, 220), (170, 170, 176), (110, 110, 118)]
-PANEL_THICKNESS = 1.2
+# Thin panels are thickened to this fraction of a cell (4.5 cm at 1.2 m cells).
+PANEL_RATIO = 0.0375
 
 
 def minimal_meshing():
@@ -203,8 +208,20 @@ def minimal_meshing():
     return mp
 
 
-def toon_mesh(idef):
-    """Flat-coloured low-poly mesh of a block definition (definition coordinates)."""
+def toon_color(obj):
+    """Explicit part colour from the object's `Toon_Color` user text ("r,g,b"), or None."""
+    raw = obj.Attributes.GetUserString("Toon_Color")
+    if not raw:
+        return None
+    rgb = [int(round(float(x))) for x in raw.replace(";", ",").split(",")]
+    if len(rgb) != 3 or not all(0 <= x <= 255 for x in rgb):
+        raise Exception("Toon_Color must be 'r,g,b' (0-255), got '{}'.".format(raw))
+    return tuple(rgb)
+
+
+def toon_mesh(idef, panel_thickness):
+    """Flat-coloured low-poly mesh of a block definition (definition coordinates). Parts with a
+    `Toon_Color` user text keep their own shape and that colour; other parts get a palette role."""
     base, accent, detail = PALETTES.get(idef.Name, DEFAULT_PALETTE)
     parts = []
     for o in idef.GetObjects():
@@ -226,21 +243,23 @@ def toon_mesh(idef):
         if m.Faces.Count == 0:
             continue
         if not solid:
-            thick = m.Offset(PANEL_THICKNESS, True)
+            thick = m.Offset(panel_thickness, True)
             if thick is not None and thick.Faces.Count > 0:
                 m = thick
-        parts.append((m, solid, volume))
+        parts.append((m, solid, volume, toon_color(o)))
 
     # Small solid parts (taps, shower heads, side tables, chairs) are details: drawn as their
     # bounding box in the detail colour. Open panels are accents, everything else is base.
     block_box = rg.BoundingBox.Empty
-    for m, _, _ in parts:
+    for m, _, _, _ in parts:
         block_box.Union(m.GetBoundingBox(True))
     block_size = block_box.Diagonal.Length or 1.0
     vertices, faces, colors = [], [], []
-    for m, solid, volume in parts:
+    for m, solid, volume, explicit in parts:
         box = m.GetBoundingBox(True)
-        if not solid:
+        if explicit is not None:
+            col = explicit
+        elif not solid:
             col = accent
         elif box.Diagonal.Length < 0.3 * block_size:
             col = detail
@@ -368,6 +387,11 @@ if Train:
     if any(not mesh.Faces[i].IsQuad for i in range(mesh.Faces.Count)):
         raise Exception("Sample mesh must contain quads.")
 
+    edge_lengths = sorted(mesh.TopologyEdges.EdgeLine(i).Length for i in range(mesh.TopologyEdges.Count))
+    cell_size = edge_lengths[len(edge_lengths) // 2]
+    units = {Rhino.UnitSystem.Meters: "m", Rhino.UnitSystem.Centimeters: "cm",
+             Rhino.UnitSystem.Millimeters: "mm"}.get(doc.ModelUnitSystem, str(doc.ModelUnitSystem))
+
     tile_types = list(dict.fromkeys(str(unwrap(t)) for t in (types or [])))
     if not tile_types:
         raise Exception("The types input must contain at least one non-Empty tile type.")
@@ -416,7 +440,7 @@ if Train:
         branch_def_points[branch] = definition_points(idef)
         if name not in assets:
             assets[name] = {
-                "mesh": toon_mesh(idef),
+                "mesh": toon_mesh(idef, PANEL_RATIO * cell_size),
                 "control_points": [{"tile": t, "point": [r4(p.X), r4(p.Y)]}
                                    for t, p in sorted(branch_def_points[branch].items())],
             }
@@ -478,6 +502,8 @@ if Train:
 
     model = {
         "version": 3,
+        "units": units,
+        "cell_size": r4(cell_size),
         "direction_convention": ["AB", "BC", "CD", "DA"],
         "diagonal_convention": "shared_topology_vertex_without_shared_edge",
         "sample_faces": mesh.Faces.Count,
@@ -503,6 +529,6 @@ if Train:
     with open(path, "w") as f:
         json.dump(model, f, indent=1)
 
-    Status = "Trained {} faces, {} tile types, {} assemblies, {} assets. Saved {}.".format(
-        len(faces), len(tile_types), len(patterns), len(assets), path)
+    Status = "Trained {} faces, {} tile types, {} assemblies, {} assets, cell {} {}. Saved {}.".format(
+        len(faces), len(tile_types), len(patterns), len(assets), r4(cell_size), units, path)
     print(Status)

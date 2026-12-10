@@ -13,6 +13,7 @@ room polygon ──► quad mesh ──► face graph ──► placements ─�
 ```
 
 - [Concepts](#concepts)
+- [Units and grid size](#units-and-grid-size)
 - [Training (Grasshopper)](#training-grasshopper)
 - [Model file format](#model-file-format)
 - [Toon assets](#toon-assets)
@@ -40,6 +41,28 @@ room polygon ──► quad mesh ──► face graph ──► placements ─�
 
 `Free` is a normal tile with no furniture, such as the clearance in front of a toilet. Like `Empty`,
 it counts as "nothing here" in the post-solve diagonal check.
+
+## Units and grid size
+
+Everything is in **metres**, and one furniture cell is **1.2 m**.
+
+- **Template.** `Interior.3dm` (the training sample, the block definitions and the rooms) was
+  rescaled on 2026-12-10. It was drawn at 32 template units per cell. Geometry was scaled by
+  0.0375 (32 units = 1.2 m) and the document set to metres. Block instances keep their position
+  and rotation; only the definitions were scaled. Scaled heights: table top 0.70 m, kitchen counter
+  0.92 m, tall kitchen unit 2.03 m, bed 2.0 × 2.0 m.
+- **Model file.** The model records `"units": "m"` and `"cell_size": 1.2`, the sample's median edge
+  length. All geometry in it (asset meshes, control points, frame points) is in those units.
+- **Room mesh.** The toon meshes are never scaled, so the room grid has to match the cell size.
+  Aim for actual edges of about **1.15–1.3 m**:
+  - smaller cells make furniture spill into its neighbours and the walls;
+  - larger cells leave gaps around kitchen runs and baths.
+- **`l_tar`.** It is only a target: the mesher divides each room side into a whole number of
+  cells. Check the median edge length of the result, not `l_tar`. `Gridification.gh` uses
+  `l_tar = 1.3125` (the old 35 units). On the fixture room it gives 21 faces with edges
+  1.06–1.36 m (median 1.26 m).
+- **Tolerances.** The solver tolerance is in metres too: `LayoutParams::default()` uses 1 mm. The
+  training nodes use 0.00375 m, the old 0.1 template units.
 
 ## Training (Grasshopper)
 
@@ -82,6 +105,8 @@ JSON, `"version": 3`. The Rust loader also accepts version 2, which is the same 
 ```jsonc
 {
   "version": 3,
+  "units": "m",                      // units of all geometry below
+  "cell_size": 1.2,                  // median edge length of the training sample
   "direction_convention": ["AB", "BC", "CD", "DA"],
   "diagonal_convention": "shared_topology_vertex_without_shared_edge",
   "sample_faces": 178,
@@ -101,8 +126,8 @@ JSON, `"version": 3`. The Rust loader also accepts version 2, which is the same 
                  { "tile": "Free",   "closed": [],  "open": [] } ],
       "links": [ [0, 3, 1, 1] ],          // side 3 of cell 0 touches side 1 of cell 1
       "frames": [                          // v3: one per cell, block-definition coordinates
-        { "tile": "Toilet", "point": [0.2197, -17.5346], "dir": [0.0, -1.0] },
-        { "tile": "Free",   "point": [0.2197,  12.3951], "dir": [0.0, -1.0] }
+        { "tile": "Toilet", "point": [0.0082, -0.6575], "dir": [0.0, -1.0] },
+        { "tile": "Free",   "point": [0.0082,  0.4648], "dir": [0.0, -1.0] }
       ]
     }
   ],
@@ -134,15 +159,29 @@ in block coordinates:
 
 - Closed Breps and extrusions are meshed with the fewest faces: planar faces become single
   polygons, so a box has 6 faces.
-- Open surfaces (backrests, shower walls) are thickened into 1.2-unit slabs and drawn in the
+- Open surfaces (backrests, shower walls) are thickened into slabs 3.75 % of a cell thick (4.5 cm) and drawn in the
   **accent** colour.
 - Small solid parts (bounding box under 30 % of the block's) become a single box in the
   **detail** colour (taps, shower heads, side tables). Everything else is **base**.
 - Each block has its own `(base, accent, detail)` palette (`PALETTES` in the training script).
   Points and curves are skipped.
+- **Explicit colour.** A part with the user text `Toon_Color = r,g,b` (0–255) keeps its own
+  shape (no box simplification, no slab offset) and takes that colour. Use it for
+  details that should read from above: the kitchens use it for the countertop, cooktop,
+  burners, sink, bowl and tap.
 
 Vertices are not shared between parts, so faces render flat-shaded. All 14 current assets
-together have 632 faces.
+together have 865 faces (Kitchen_Small 133, Kitchen_corner 159).
+
+### Adding detail to an asset
+
+1. In `Interior.3dm`, edit the block definition (`BlockEdit`) and model the detail as closed
+   solids in metres. Keep it inside the block's footprint, and put it on top of the existing parts if it
+   should show in plan.
+2. Give each part the user text `Toon_Color` (for example `34,34,38` for a black cooktop).
+3. Run TRAINING_v3 in `Gridification.gh` with a tolerance of `0.00375`. It rewrites
+   `Templates/WFC_template_v3.json`. Then copy that file to `tests/fixtures/gridification/` and
+   run `cargo test --test layout_examples`.
 
 ## Rust API
 
@@ -251,7 +290,7 @@ cargo test --test layout_examples      # Gridification fixture
 
 | File | Contents |
 |---|---|
-| `case.json` | Room polygon, window polylines, the quad mesh GH produced (`l_tar` 35), seed, tolerance, attempts |
+| `case.json` | Room polygon, window polylines, the quad mesh GH produced (`l_tar` 35), seed, tolerance, attempts. In the old template units, from before the switch to metres |
 | `WFC_template.json`, `WFC_template_v3.json` | The trained models (v2 and v3) |
 | `Bed.json` | Quotas (`Bed_large` 1, `Storage` 3, `Reading_spot` 1) |
 | `python_diagnostic.json` | The Python solver's diagnostic output for the same case |
@@ -263,7 +302,8 @@ The fixture tests check that:
   every contact seen in the sample, diagonal limits, quota never exceeded);
 - same seed gives the same layout with 1 thread or many;
 - `layout_domain` produces the same 21-face mesh as Grasshopper;
-- the v3 model loads with the same patterns as v2.
+- the v3 model (metres) loads with the same patterns as v2;
+- scaling the room, windows, `l_tar` and tolerance by 0.0375 gives the same mesh and layout.
 
 To refresh the fixtures after retraining, copy the new model files into the fixture folder. The
 Python diagnostic can be re-exported from the solver node's `out` output.
