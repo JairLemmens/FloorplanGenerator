@@ -194,15 +194,46 @@ fn layout_domain_meshes_the_room_like_grasshopper() {
 }
 
 #[test]
-fn v3_model_with_assets_loads_with_the_same_patterns() {
+fn v3_model_with_assets_has_the_same_assemblies() {
+    // The v3 sample has since been corrected (kitchens turned, bedrooms split off), so pattern
+    // order and closed sides differ from the v2 fixture; the assemblies themselves must not.
     let v2 = model();
     let v3 = WfcModel::from_path(&format!("{DIR}/WFC_template_v3.json")).unwrap();
-    assert_eq!(v2.patterns.len(), v3.patterns.len());
     assert_eq!(v2.categories, v3.categories);
-    for (a, b) in v2.patterns.iter().zip(&v3.patterns) {
-        assert_eq!(a.block_name, b.block_name);
-        assert_eq!(a.links, b.links);
+    let shapes = |m: &WfcModel| {
+        let mut s: Vec<String> = m.patterns.iter().map(|p| format!("{} {:?}", p.block_name, p.links)).collect();
+        s.sort();
+        s
+    };
+    assert_eq!(shapes(&v2), shapes(&v3));
+}
+
+#[test]
+fn cabinets_are_trained_with_their_back_to_a_wall() {
+    // Cabinet geometry runs from the control point towards block +y, so +y is the back. The
+    // frame gives side 0's edge direction in block coordinates; side k's outward normal is that
+    // direction turned by 90° · k − 90°.
+    let v3 = read("WFC_template_v3.json");
+    let mut seen = 0;
+    for (i, p) in v3["patterns"].as_array().unwrap().iter().enumerate() {
+        if p["block_name"] != "Cabinet" {
+            continue;
+        }
+        seen += 1;
+        let d = &p["frames"][0]["dir"];
+        let (dx, dy) = (d[0].as_f64().unwrap(), d[1].as_f64().unwrap());
+        let mut n = (dy, -dx);
+        let mut back = None;
+        for k in 0..4 {
+            if n.1 > 0.99 {
+                back = Some(k);
+            }
+            n = (-n.1, n.0);
+        }
+        let closed = usizes(&p["cells"][0]["closed"]);
+        assert!(back.is_some_and(|b| closed.contains(&b)), "Cabinet pattern {i}: back side {back:?}, closed {closed:?}");
     }
+    assert!(seen > 0);
 }
 
 #[test]

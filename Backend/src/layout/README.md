@@ -72,13 +72,23 @@ runs [`wfc_training_v3.py`](../../../Grasshopper%20Plugin/Scripts/wfc_training_v
 **Preparing a sample**, in the Rhino document (`Interior.3dm`):
 
 1. Model a quad mesh of sample rooms (the `sampleMesh` input). Draw window curves along its edges
-   (`WindowLines`).
+   (`WindowLines`: every curve on the `Windows` layer). Doors are openings too: draw them the same
+   way. Name them `Door` (and give them the user text `WFC_Opening = door`) so they can be told
+   apart later. The model does not distinguish doors from windows; both are **open** sides. At
+   layout time, pass doors in `LayoutParams::windows`.
 2. Place block instances on it. Each block definition holds:
    - its geometry (Breps, extrusions or meshes);
    - one point object per cell, with user text `WFC_Type = <tile name>`. A point must land inside
      the sample face that the cell covers.
 3. Give every block instance the user text `WFC_Cat = <category>`.
 4. Faces without a block point are `Empty`. The sample needs at least one of them.
+5. Put every block against the walls it belongs on. A side is **closed** (a wall) only where
+   the mesh edge is naked and not on a window. Training uses the mesh topology, which joins
+   vertices that are exactly coincident. So to put a wall between two rooms in one sample mesh,
+   pull one room's vertices on the shared edge about 1 cm away. Keep cells square: at an inside
+   corner, move the vertex 1 cm along both axes. The two bedrooms in `Interior.3dm` are split
+   from the living room this way, so the wardrobe backs are walls.
+   `cabinets_are_trained_with_their_back_to_a_wall` in the tests checks this for cabinets.
 
 **Inputs**, the same as the old `TRAINING` node: `sampleMesh`, `JSONPath`, `Train`,
 `modulePoints` and `moduleTypes` (one branch per block instance), `blockNames`, `blockCategories`,
