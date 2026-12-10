@@ -250,6 +250,69 @@ pub trait QuadMeshOps: TopologyOps {
         Ok(())
     }
 
+    /// Corner points of a face, in face order.
+    fn face_points(&self, face: Id) -> Option<Vec<Pt2>> {
+        self.face_vert_ids(face)?.iter().map(|&v| self.point(v)).collect()
+    }
+
+    /// Vertex average of a face.
+    fn face_centroid(&self, face: Id) -> Option<Pt2> {
+        let pts = self.face_points(face)?;
+        let n = pts.len() as f64;
+        Some(Pt2::new(pts.iter().map(|p| p.x).sum::<f64>() / n, pts.iter().map(|p| p.z).sum::<f64>() / n))
+    }
+
+    /// End points of an edge.
+    fn edge_points(&self, edge: Id) -> Option<(Pt2, Pt2)> {
+        match self.edge_vert_ids(edge)? {
+            &[a, b] => Some((self.point(a)?, self.point(b)?)),
+            _ => None,
+        }
+    }
+
+    /// An edge with exactly one adjacent face.
+    fn is_boundary_edge(&self, edge: Id) -> bool { self.edge_faces(edge).len() == 1 }
+
+    /// Face across side `side` of `face` (side `i` is the edge `verts[i] -> verts[i + 1]`), with the
+    /// index of that same edge among the neighbour's sides. `None` on the boundary.
+    fn face_side_neighbor(&self, face: Id, side: usize) -> Option<(Id, usize)> {
+        let edge = *self.face_edge_ids(face)?.get(side)?;
+        let other = self.edge_faces(edge).iter().copied().find(|&f| f != face)?;
+        let their_side = self.face_edge_ids(other)?.iter().position(|&e| e == edge)?;
+        Some((other, their_side))
+    }
+
+    /// Faces sharing at least one vertex with `face` (edge and corner neighbours), excluding `face`.
+    fn face_vertex_neighbors(&self, face: Id) -> Option<Vec<Id>> {
+        let mut out = Vec::new();
+        for &v in self.face_vert_ids(face)? {
+            for &e in self.vert_edge_ids(v).unwrap_or(&[]) {
+                for &f in self.edge_faces(e) {
+                    if f != face && !out.contains(&f) {
+                        out.push(f);
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Reverse every clockwise face (in the x/z plane) so all faces wind counter-clockwise. Vertices
+    /// `[a, b, c, d]` become `[a, d, c, b]` and the side edges are reordered to match.
+    fn orient_ccw(&mut self) {
+        for id in self.face_ids() {
+            let Some(pts) = self.face_points(id) else { continue };
+            let n = pts.len();
+            let area: f64 = (0..n).map(|i| pts[i].x * pts[(i + 1) % n].z - pts[(i + 1) % n].x * pts[i].z).sum();
+            if area >= 0.0 {
+                continue;
+            }
+            let face = self.topology_mut().faces.get_mut(id).unwrap();
+            face.verts[1..].reverse();
+            face.edges.reverse();
+        }
+    }
+
     fn append(&mut self, other: &QuadMesh) -> HashMap<Id, Id> {
         let remap: HashMap<_, _> = other.vertices().map(|(id, v)| (id, self.add_mesh_vertex(Pt2::new(v.coords.x, v.coords.z)))).collect();
         for (_, face) in other.faces() { let q: [Id; 4] = face.try_into().unwrap(); self.add_quad(q.map(|id| remap[&id])).unwrap(); }

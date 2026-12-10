@@ -3,6 +3,7 @@ pub mod base_types;
 pub mod building;
 pub mod bindings;
 pub mod construction;
+pub mod layout;
 pub mod quads;
 mod serde_points;
 pub mod topology;

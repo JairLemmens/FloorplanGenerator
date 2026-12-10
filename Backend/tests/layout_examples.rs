@@ -1,0 +1,206 @@
+//! Gridification fixture (exported from the Grasshopper definition): the Rust layout must
+//! reproduce the Python solver's face topology and placements, and produce valid layouts.
+
+use std::collections::BTreeSet;
+use std::fs;
+
+use floorplan_backend::layout::graph::FaceGraph;
+use floorplan_backend::layout::model::WfcModel;
+use floorplan_backend::layout::placements::find_placements;
+use floorplan_backend::layout::{Layout, LayoutParams, layout_domain, layout_mesh};
+use floorplan_backend::quads::mesh::Quads;
+use floorplan_backend::quads::types::QuadMesh;
+use floorplan_backend::topology::ops::TopologyOps;
+use opengeometry::geometry::poly2d::Pt2;
+use serde_json::Value;
+
+const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gridification");
+
+fn read(name: &str) -> Value {
+    serde_json::from_str(&fs::read_to_string(format!("{DIR}/{name}")).unwrap()).unwrap()
+}
+
+fn pts(v: &Value) -> Vec<Pt2> {
+    v.as_array().unwrap().iter().map(|p| Pt2::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap())).collect()
+}
+
+fn usizes(v: &Value) -> Vec<usize> {
+    v.as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect()
+}
+
+fn case_mesh(case: &Value) -> QuadMesh {
+    let faces = case["mesh_faces"].as_array().unwrap().iter().map(|q| usizes(q).try_into().unwrap()).collect();
+    Quads { pts: pts(&case["mesh_vertices"]), faces }.to_mesh()
+}
+
+fn model() -> WfcModel {
+    WfcModel::from_path(&format!("{DIR}/WFC_template.json")).unwrap()
+}
+
+fn params(case: &Value) -> LayoutParams {
+    // Bed.json in priority order (serde_json maps are sorted, so the order is spelled out here).
+    let quotas = vec![("Bed_large".to_string(), 1), ("Storage".to_string(), 3), ("Reading_spot".to_string(), 1)];
+    let bed = read("Bed.json");
+    assert_eq!(bed.as_object().unwrap().len(), quotas.len());
+    for (k, q) in &quotas {
+        assert_eq!(bed[k].as_u64(), Some(*q as u64));
+    }
+    LayoutParams {
+        windows: case["windows"].as_array().unwrap().iter().map(pts).collect(),
+        quotas,
+        seed: case["seed"].as_u64().unwrap(),
+        max_attempts: case["max_attempts"].as_u64().unwrap() as usize,
+        tolerance: case["tolerance"].as_f64().unwrap(),
+        ..LayoutParams::default()
+    }
+}
+
+fn sides(mask: u8) -> Vec<usize> {
+    (0..4).filter(|s| mask & (1 << s) != 0).collect()
+}
+
+#[test]
+fn face_graph_matches_python_topology() {
+    let case = read("case.json");
+    let python = read("python_diagnostic.json");
+    let graph = FaceGraph::new(&case_mesh(&case), &params(&case).windows, 1e-3).unwrap();
+    let faces = python["faces"].as_array().unwrap();
+    assert_eq!(graph.len(), faces.len());
+    for f in faces {
+        let i = f["face"].as_u64().unwrap() as usize;
+        assert_eq!(sides(graph.closed[i]), usizes(&f["closed_sides"]), "closed sides of face {i}");
+        assert_eq!(sides(graph.open[i]), usizes(&f["open_sides"]), "open sides of face {i}");
+        let mut expected: Vec<_> = f["edge_neighbours"].as_array().unwrap().iter().map(|e| {
+            (e["my_side"].as_u64().unwrap() as usize, e["face"].as_u64().unwrap() as usize, e["their_side"].as_u64().unwrap() as usize)
+        }).collect();
+        expected.sort();
+        let actual: Vec<_> = (0..4).filter_map(|s| graph.nbr[i][s].map(|(g, gs)| (s, g, gs))).collect();
+        assert_eq!(actual, expected, "edge neighbours of face {i}");
+        let diag: Vec<usize> = f["diagonal_neighbours"].as_array().unwrap().iter().map(|d| d["face"].as_u64().unwrap() as usize).collect();
+        assert_eq!(graph.diagonal[i], diag, "diagonal neighbours of face {i}");
+    }
+}
+
+#[test]
+fn python_solution_is_among_rust_placements() {
+    let case = read("case.json");
+    let python = read("python_diagnostic.json");
+    let model = model();
+    let graph = FaceGraph::new(&case_mesh(&case), &params(&case).windows, 1e-3).unwrap();
+    for a in python["assemblies"].as_array().unwrap() {
+        let pi = a["pattern"].as_u64().unwrap() as usize;
+        let cells = usizes(&a["cells"]);
+        let rots: Vec<Vec<usize>> = a["rotations"].as_array().unwrap().iter().map(usizes).collect();
+        let found = find_placements(&model, pi, &graph, true);
+        let hit = found.iter().find(|p| p.cells == cells).unwrap_or_else(|| panic!("pattern {pi} at {cells:?} not found"));
+        assert_eq!(hit.rots, rots, "rotations of pattern {pi} at {cells:?}");
+    }
+}
+
+/// Independent check of a layout against the model rules the solver enforces.
+fn assert_valid(layout: &Layout, graph: &FaceGraph, model: &WfcModel, params: &LayoutParams) {
+    let tile = |f: usize| model.tile(&layout.tiles[f]).unwrap();
+    let mut group = vec![None; graph.len()];
+    for (gi, a) in layout.assemblies.iter().enumerate() {
+        for &c in &a.cells {
+            assert!(group[c].is_none(), "face {c} covered twice");
+            group[c] = Some(gi);
+        }
+    }
+    for f in 0..graph.len() {
+        if group[f].is_none() {
+            assert_eq!(layout.tiles[f], "Empty");
+            continue;
+        }
+        for g in graph.edge_neighbors(f) {
+            if group[g].is_some() && group[g] != group[f] {
+                assert!(model.edge_compatible(tile(f), tile(g)), "edge {f}-{g}: {} / {}", layout.tiles[f], layout.tiles[g]);
+            }
+        }
+        let mut counts = std::collections::HashMap::new();
+        for &d in &graph.diagonal[f] {
+            if group[d].is_some() {
+                assert!(model.diagonal_compatible(tile(f), tile(d)), "diagonal {f}-{d}");
+                *counts.entry(tile(d)).or_insert(0.0) += 1.0;
+            }
+        }
+        for (b, k) in counts {
+            assert!(k <= model.diagonal_limit(tile(f), b), "diagonal limit at face {f}");
+        }
+    }
+    for (name, q) in &params.quotas {
+        let placed = layout.assemblies.iter().filter(|a| &a.category == name).count();
+        assert!(placed <= *q as usize, "{name}: {placed} > {q}");
+    }
+}
+
+#[test]
+fn layout_meets_quota_and_rules() {
+    let case = read("case.json");
+    let model = model();
+    let params = params(&case);
+    let mut mesh = case_mesh(&case);
+    let layout = layout_mesh(&mut mesh, &model, &params).unwrap();
+    let graph = FaceGraph::new(&mesh, &params.windows, params.tolerance).unwrap();
+    assert_valid(&layout, &graph, &model, &params);
+    for (name, q) in &params.quotas {
+        let placed = layout.assemblies.iter().filter(|a| &a.category == name).count();
+        assert_eq!(placed, *q as usize, "{name}; status: {}", layout.status);
+    }
+    // "Empty diagonal never seen" is a report-only check (as in the Python solver); quota
+    // shortfalls are not expected here.
+    assert!(!layout.constraint_errors.iter().any(|e| e.contains("no more room")), "{:?}", layout.constraint_errors);
+}
+
+#[test]
+fn many_seeds_stay_valid() {
+    let case = read("case.json");
+    let model = model();
+    let base = params(&case);
+    for seed in 0..20 {
+        let params = LayoutParams { seed, ..base.clone() };
+        let mut mesh = case_mesh(&case);
+        let layout = layout_mesh(&mut mesh, &model, &params).unwrap();
+        let graph = FaceGraph::new(&mesh, &params.windows, params.tolerance).unwrap();
+        assert_valid(&layout, &graph, &model, &params);
+    }
+}
+
+#[test]
+fn same_seed_same_layout_regardless_of_threads() {
+    let case = read("case.json");
+    let model = model();
+    let params = LayoutParams { fill: true, max_attempts: 200, ..params(&case) };
+    let run = || layout_mesh(&mut case_mesh(&case), &model, &params).unwrap();
+    let a = run();
+    let b = run();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let c = pool.install(run);
+    assert_eq!(a.tiles, b.tiles);
+    assert_eq!(a.tiles, c.tiles);
+    assert_eq!(a.rotations, c.rotations);
+}
+
+#[test]
+fn layout_domain_meshes_the_room_like_grasshopper() {
+    let case = read("case.json");
+    let model = model();
+    let params = params(&case);
+    let (mesh, layout) = layout_domain(&pts(&case["polygon"]), case["l_tar"].as_f64().unwrap(), &model, &params).unwrap();
+    assert_eq!(mesh.face_count(), case["mesh_faces"].as_array().unwrap().len());
+    assert_eq!(layout.tiles.len(), mesh.face_count());
+    let unique: BTreeSet<_> = layout.assemblies.iter().map(|a| a.category.as_str()).collect();
+    assert!(unique.contains("Bed_large"), "{}", layout.status);
+}
+
+#[test]
+fn v3_model_with_assets_loads_with_the_same_patterns() {
+    let v2 = model();
+    let v3 = WfcModel::from_path(&format!("{DIR}/WFC_template_v3.json")).unwrap();
+    assert_eq!(v2.patterns.len(), v3.patterns.len());
+    assert_eq!(v2.categories, v3.categories);
+    for (a, b) in v2.patterns.iter().zip(&v3.patterns) {
+        assert_eq!(a.block_name, b.block_name);
+        assert_eq!(a.links, b.links);
+    }
+}
