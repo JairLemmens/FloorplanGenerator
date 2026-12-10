@@ -1,6 +1,8 @@
 use super::polyline::{self, Polyline, ring_edges, turn};
 pub use crate::topology::topology::QuadMesh;
-use opengeometry::geometry::poly2d::{Pt2, point_in_ring2, signed_area2};
+/// The kernel's 2D point `(x, z)`, re-exported so dependants need not depend on opengeometry themselves.
+pub use opengeometry::geometry::poly2d::Pt2;
+use opengeometry::geometry::poly2d::{point_in_ring2, signed_area2};
 
 #[derive(Clone, Debug)]
 pub struct Region {
