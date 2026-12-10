@@ -123,6 +123,18 @@ pub fn quad_mesh_from_regions(
     regions: &[Vec<Pt2>],
     l_tar: f64,
 ) -> Result<QuadMesh, MeshError> {
+    quad_mesh_from_regions_with_walls(outer, regions, &[], l_tar)
+}
+
+/// `quad_mesh_from_regions` whose simplification keeps `walls` (closed rings, e.g. rooms that
+/// `regions` subdivide): their sides inside the domain stay on mesh edges, their corners stay mesh
+/// vertices. Without walls only the outer boundary is kept and region boundaries may move.
+pub fn quad_mesh_from_regions_with_walls(
+    outer: &[Pt2],
+    regions: &[Vec<Pt2>],
+    walls: &[Vec<Pt2>],
+    l_tar: f64,
+) -> Result<QuadMesh, MeshError> {
     if !l_tar.is_finite() || l_tar <= 0.0 {
         return Err(MeshError::InvalidTargetLength);
     }
@@ -144,7 +156,7 @@ pub fn quad_mesh_from_regions(
     let patches = conform::refine_bad_patches(patches, &qparams, tol);
     let counts = conform::choose_counts(&patches, &qparams, tol);
     let initial = conform::mesh_layout(&patches, &counts, tol);
-    Ok(simplify::simplify(initial, &domain, &qparams, tol).to_mesh())
+    Ok(simplify::simplify_with_walls(initial, &domain, walls, &qparams, tol).to_mesh())
 }
 
 /// Number of reflex corners (interior angle > pi + tol) of a ring in either orientation.
@@ -236,7 +248,8 @@ pub fn finish_regions(regions: Vec<Vec<Pt2>>) -> Vec<Vec<Pt2>> {
 /// Quad mesh of a partition (e.g. from `Partition::from_sdfs` + `straighten`): its faces become the
 /// regions and its outer boundary the domain. Coordinates are multiplied by `scale` before meshing
 /// (`l_tar` and `weld_tol` are in scaled units); the mesh is returned in scaled units. Pipeline:
-/// weld (tol) -> split regions with reflex corners (`finish_regions`) -> weld -> `quad_mesh_from_regions`.
+/// weld (tol) -> split regions with reflex corners (`finish_regions`) -> weld -> `quad_mesh_from_regions`,
+/// with the faces' boundaries kept as walls (the mesh has edges along every boundary between two faces).
 pub fn quad_mesh_from_partition(
     part: &partition::Partition,
     scale: f64,
@@ -250,9 +263,9 @@ pub fn quad_mesh_from_partition(
             .ok_or_else(|| MeshError::Pipeline("partition has no outer boundary".to_string()))?,
     );
     let regions: Vec<_> = part.polygons().iter().map(|(_, p)| to_pts(p)).collect();
-    let regions = weld_regions(&regions, &outer, weld_tol);
-    let regions = weld_regions(&finish_regions(regions), &outer, weld_tol);
-    quad_mesh_from_regions(&outer, &regions, l_tar)
+    let walls = weld_regions(&regions, &outer, weld_tol);
+    let regions = weld_regions(&finish_regions(walls.clone()), &outer, weld_tol);
+    quad_mesh_from_regions_with_walls(&outer, &regions, &walls, l_tar)
 }
 
 /// Run the full pipeline, keeping every intermediate stage.
