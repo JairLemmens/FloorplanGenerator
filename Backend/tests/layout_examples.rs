@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::fs;
 
 use floorplan_backend::layout::graph::FaceGraph;
-use floorplan_backend::layout::model::WfcModel;
+use floorplan_backend::layout::model::{WallRule, WfcModel};
 use floorplan_backend::layout::placements::find_placements;
 use floorplan_backend::layout::{Layout, LayoutParams, layout_domain, layout_mesh};
 use floorplan_backend::quads::mesh::Quads;
@@ -234,6 +234,26 @@ fn cabinets_are_trained_with_their_back_to_a_wall() {
         assert!(back.is_some_and(|b| closed.contains(&b)), "Cabinet pattern {i}: back side {back:?}, closed {closed:?}");
     }
     assert!(seen > 0);
+}
+
+#[test]
+fn v3_model_learns_a_consistent_back_for_wall_blocks() {
+    // Quadrants: 0 = +x, 1 = +y, 2 = -x, 3 = -y (block coordinates). The kitchen's tap is at -x, the cabinet's body
+    // runs towards +y, the toilet, washbasin and bed headboard sit at -y.
+    let v3 = WfcModel::from_path(&format!("{DIR}/WFC_template_v3.json")).unwrap();
+    // Bath is the one block the sample disagrees on (its long side at -x twice, at +x once): it only has to touch a
+    // wall. Its mesh is symmetric in x, so this does not show.
+    let warned: Vec<&str> = v3.warnings.iter().map(|(b, _)| b.as_str()).collect();
+    assert_eq!(warned, ["Bath"], "{:?}", v3.warnings);
+    assert_eq!(v3.walls.get("Bath"), Some(&WallRule::AnyWall));
+    for (block, q) in [("Cabinet", 1), ("Kitchen_Small", 2), ("Toilet", 3), ("Washtable_small", 3), ("Bed_large", 3)] {
+        assert_eq!(v3.walls.get(block), Some(&WallRule::Back(q)), "{block}");
+    }
+    for block in ["Table_Large", "Table_small", "Couch", "Reading_chair"] {
+        assert!(!v3.walls.contains_key(block), "{block} is free-standing");
+    }
+    // The v2 model has no frames: no wall rules, so the Python parity above is unaffected.
+    assert!(model().walls.is_empty());
 }
 
 #[test]

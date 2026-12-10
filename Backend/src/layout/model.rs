@@ -22,9 +22,22 @@ struct RawCell {
     open: Vec<u8>,
 }
 
+/// v3: per cell, the direction of side 0 of the sample face under the cell, in block coordinates.
+#[derive(Deserialize)]
+struct RawFrame {
+    dir: [f64; 2],
+}
+
+fn one() -> u32 { 1 }
+
 #[derive(Deserialize)]
 struct RawPattern {
     cells: Vec<RawCell>,
+    #[serde(default)]
+    frames: Vec<RawFrame>,
+    /// How many identical sample instances were merged into this pattern.
+    #[serde(default = "one")]
+    count: u32,
     #[serde(default)]
     links: Vec<[usize; 4]>,
     #[serde(default)]
@@ -70,7 +83,33 @@ pub struct Pattern {
     pub tree: Vec<(usize, usize, usize)>,
     pub block_name: String,
     pub category: usize,
+    /// Sample instances merged into this pattern.
+    pub count: u32,
+    /// v3: per cell, the direction (quadrant, see [`WallRule`]) of side 0 of the sample face in block coordinates.
+    pub frame_dirs: Option<Vec<u8>>,
+    /// Per cell: the pattern side that faces the block's back (set when its rule is [`WallRule::Back`]).
+    pub back_side: Vec<Option<u8>>,
 }
+
+/// How a wall-bound block must touch the walls, learned from the sample (v3 frames). A block is wall-bound when more
+/// than half of its sample instances touch a wall.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WallRule {
+    /// Every wall-touching instance had a wall on this side of the block, in block coordinates (quadrant: 0 = +x,
+    /// 1 = +y, 2 = -x, 3 = -y): that side is its back and must be on a wall.
+    Back(u8),
+    /// The instances disagree on the side: some cell must touch a wall, the orientation is not enforced.
+    AnyWall,
+}
+
+/// Quadrant (0 = +x, 1 = +y, 2 = -x, 3 = -y) nearest to the direction `d`.
+fn quadrant(d: [f64; 2]) -> u8 {
+    ((d[1].atan2(d[0]) / std::f64::consts::FRAC_PI_2).round() as i64).rem_euclid(4) as u8
+}
+
+/// Quadrant of the outward normal of side `side` of a cell whose side 0 runs in quadrant `dir`. Faces wind
+/// counter-clockwise, so side `s` runs in quadrant `dir + s` and its outward normal is that turned by -90°.
+pub fn side_normal(dir: u8, side: u8) -> u8 { (dir + side + 3) % 4 }
 
 #[derive(Clone, Debug)]
 pub struct WfcModel {
@@ -84,6 +123,11 @@ pub struct WfcModel {
     pub patterns: Vec<Pattern>,
     /// Category names in order of first appearance in `patterns`.
     pub categories: Vec<String>,
+    /// Wall rule per wall-bound block (by block name); empty without v3 frames.
+    pub walls: HashMap<String, WallRule>,
+    /// `(block, message)`: problems with the sample that do not stop the model from loading, such as a wall-bound
+    /// block whose instances disagree on which side goes against the wall.
+    pub warnings: Vec<(String, String)>,
 }
 
 fn side_mask(sides: &[u8]) -> Result<u8, LayoutError> {
@@ -129,6 +173,8 @@ impl WfcModel {
             signatures: Vec::new(),
             patterns: Vec::new(),
             categories: Vec::new(),
+            walls: HashMap::new(),
+            warnings: Vec::new(),
         };
         for name in names.iter().map(String::as_str).chain([EMPTY]) {
             model.intern(name);
@@ -200,10 +246,80 @@ impl WfcModel {
             if p.links.iter().any(|l| l[0] >= cells.len() || l[2] >= cells.len() || l[1] >= 4 || l[3] >= 4) {
                 return err(format!("pattern {pi} has an invalid link"));
             }
-            model.patterns.push(Pattern { cells, links: p.links, tree, block_name: p.block_name, category });
+            let frame_dirs = if p.frames.is_empty() {
+                None
+            } else if p.frames.len() == cells.len() {
+                Some(p.frames.iter().map(|f| quadrant(f.dir)).collect())
+            } else {
+                return err(format!("pattern {pi} has {} frames for {} cells", p.frames.len(), cells.len()));
+            };
+            let back_side = vec![None; cells.len()];
+            model.patterns.push(Pattern { cells, links: p.links, tree, block_name: p.block_name, category, count: p.count, frame_dirs, back_side });
         }
+        model.learn_walls();
         Ok(model)
     }
+
+    /// Wall rule per block from the patterns' frames and closed sides, weighted by `count`, and every cell's back side.
+    fn learn_walls(&mut self) {
+        // block -> (instances, wall-touching instances, instances with a wall per block side)
+        let mut blocks: Vec<(String, u32, u32, [u32; 4])> = Vec::new();
+        for p in &self.patterns {
+            let Some(dirs) = &p.frame_dirs else { continue };
+            let mut sides = [false; 4];
+            for (c, &d) in p.cells.iter().zip(dirs) {
+                for s in 0..4u8 {
+                    if c.closed & (1 << s) != 0 {
+                        sides[side_normal(d, s) as usize] = true;
+                    }
+                }
+            }
+            let i = match blocks.iter().position(|b| b.0 == p.block_name) {
+                Some(i) => i,
+                None => {
+                    blocks.push((p.block_name.clone(), 0, 0, [0; 4]));
+                    blocks.len() - 1
+                }
+            };
+            let b = &mut blocks[i];
+            b.1 += p.count;
+            if sides.contains(&true) {
+                b.2 += p.count;
+            }
+            for q in 0..4 {
+                if sides[q] {
+                    b.3[q] += p.count;
+                }
+            }
+        }
+        const NAMES: [&str; 4] = ["+x", "+y", "-x", "-y"];
+        for (name, n, walled, per_side) in blocks {
+            if walled * 2 <= n {
+                continue;
+            }
+            let rule = match (0..4u8).find(|&q| per_side[q as usize] == walled) {
+                Some(q) => WallRule::Back(q),
+                None => {
+                    let seen: Vec<String> = (0..4).filter(|&q| per_side[q] > 0).map(|q| format!("{} {}", NAMES[q], per_side[q])).collect();
+                    self.warnings.push((name.clone(), format!(
+                        "Block '{name}': its {walled} wall-touching sample instances disagree on the wall side ({}); \
+                         it is kept against a wall, but its orientation is not enforced. Retrain with every instance's back to a wall.",
+                        seen.join(", ")
+                    )));
+                    WallRule::AnyWall
+                }
+            };
+            self.walls.insert(name, rule);
+        }
+        for p in &mut self.patterns {
+            if let (Some(WallRule::Back(q)), Some(dirs)) = (self.walls.get(&p.block_name), &p.frame_dirs) {
+                p.back_side = dirs.iter().map(|&d| Some((q + 5 - d) % 4)).collect();
+            }
+        }
+    }
+
+    /// Wall rule of the block of pattern `pi`, if the block is wall-bound.
+    pub fn wall_rule(&self, pi: usize) -> Option<&WallRule> { self.walls.get(&self.patterns[pi].block_name) }
 
     fn intern(&mut self, name: &str) -> TileId {
         if let Some(&id) = self.tile_index.get(name) {

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::graph::FaceGraph;
-use super::model::{TileId, WfcModel};
+use super::model::{TileId, WallRule, WfcModel};
 
 #[derive(Clone, Debug)]
 pub struct Placement {
@@ -21,9 +21,33 @@ fn rotate_mask(m: u8, r: usize) -> u8 {
     ((m << r) | (m >> ((4 - r) % 4))) & 0b1111
 }
 
+/// A wall-bound block (see [`WallRule`]) placed on faces `m` with rotations `r` keeps its back to a wall: every cell
+/// trained with a wall at the block's back has that side on a closed target side, and a pattern without such a cell
+/// (one trained away from the walls) needs at least one cell's back on a wall. Under [`WallRule::AnyWall`] some cell
+/// must touch a wall.
+fn wall_fit(model: &WfcModel, pi: usize, graph: &FaceGraph, m: &[usize], r: &[usize]) -> bool {
+    let pat = &model.patterns[pi];
+    let on_wall = |k: usize, s: u8| graph.closed[m[k]] & (1 << ((s as usize + r[k]) % 4)) != 0;
+    match model.wall_rule(pi) {
+        None => true,
+        Some(WallRule::AnyWall) => m.iter().any(|&f| graph.closed[f] != 0),
+        Some(WallRule::Back(_)) => {
+            let mut trained = (0..m.len())
+                .filter_map(|k| pat.back_side[k].filter(|&s| pat.cells[k].closed & (1 << s) != 0).map(|s| (k, s)))
+                .peekable();
+            if trained.peek().is_none() {
+                (0..m.len()).any(|k| pat.back_side[k].is_some_and(|s| on_wall(k, s)))
+            } else {
+                trained.all(|(k, s)| on_wall(k, s))
+            }
+        }
+    }
+}
+
 /// All placements of pattern `pi`. Boundary sides must coincide exactly with the target's naked
 /// sides; a pattern side trained as open may land on a closed side, but a target window side must
-/// be open in the pattern; every cell's trained boundary signature must be allowed for its tile.
+/// be open in the pattern; every cell's trained boundary signature must be allowed for its tile;
+/// a wall-bound block keeps its back to a wall ([`wall_fit`]).
 pub fn find_placements(model: &WfcModel, pi: usize, graph: &FaceGraph, rotate: bool) -> Vec<Placement> {
     let pat = &model.patterns[pi];
     let k_cells = pat.cells.len();
@@ -70,7 +94,7 @@ pub fn find_placements(model: &WfcModel, pi: usize, graph: &FaceGraph, rotate: b
             let links_fit = pat.links.iter().all(|&[a, sa, b, sb]| {
                 graph.nbr[m[a]][(sa + r[a]) % 4] == Some((m[b], (sb + r[b]) % 4))
             });
-            if !links_fit {
+            if !links_fit || !wall_fit(model, pi, graph, &m, &r) {
                 continue;
             }
             match by_cells.get(&m) {
@@ -111,6 +135,66 @@ mod tests {
                 "links": [[0, 1, 1, 3]], "block_name": "AB", "category": "AB"
             }]
         }"#).unwrap()
+    }
+
+    /// Single-cell cabinets (v3, with frames): `patterns` is the JSON list of `(closed sides, frame dir, count)`.
+    fn cabinet_model(patterns: &[(&str, &str, u32)]) -> WfcModel {
+        let pats: Vec<String> = patterns.iter().map(|(closed, dir, count)| format!(
+            r#"{{"cells": [{{"tile": "Cabinet", "closed": {closed}, "open": []}}], "links": [], "block_name": "Cabinet",
+                "category": "Storage", "count": {count}, "frames": [{{"tile": "Cabinet", "point": [0, 0], "dir": {dir}}}]}}"#
+        )).collect();
+        WfcModel::from_json(&format!(r#"{{
+            "version": 3,
+            "direction_convention": ["AB", "BC", "CD", "DA"],
+            "tiles": {{"Cabinet": {{}}, "Empty": {{}}}},
+            "transitions": {{"Cabinet": {{"Empty": 1}}, "Empty": {{"Cabinet": 1, "Empty": 1}}}},
+            "diagonal_transitions": {{"Cabinet": {{"Empty": 1}}, "Empty": {{"Cabinet": 1}}}},
+            "diagonal_limits": {{"Cabinet": {{"Empty": 4}}}},
+            "boundary_signatures": {{"Cabinet": [[0, 0], [1, 0], [2, 0]]}},
+            "patterns": [{}]
+        }}"#, pats.join(","))).unwrap()
+    }
+
+    fn grid3() -> FaceGraph {
+        let g: Vec<Vec<_>> = (0..=3).map(|i| (0..=3).map(|j| point(i as f64, j as f64)).collect()).collect();
+        FaceGraph::new(&Quads::from_grid(&g).to_mesh(), &[], 1e-6).unwrap()
+    }
+
+    #[test]
+    fn consistent_wall_side_becomes_the_back_and_floating_patterns_are_dropped() {
+        // Side 2 of a face whose side 0 runs along +x faces +y: both wall-touching instances have their wall at +y.
+        let model = cabinet_model(&[("[2]", "[1, 0]", 2), ("[]", "[1, 0]", 1)]);
+        assert_eq!(model.walls.get("Cabinet"), Some(&WallRule::Back(1)));
+        assert_eq!(model.patterns[0].back_side, vec![Some(2)]);
+        assert_eq!(model.patterns[1].back_side, vec![Some(2)]);
+        assert!(model.warnings.is_empty());
+        let graph = grid3();
+        // Against a wall: the four edge-middle faces, one rotation each, back side on the wall.
+        let found = find_placements(&model, 0, &graph, true);
+        assert_eq!(found.len(), 4);
+        for p in &found {
+            assert_eq!(p.rots.len(), 1);
+            assert_ne!(graph.closed[p.cells[0]] & (1 << ((2 + p.rots[0][0]) % 4)), 0);
+        }
+        // The pattern trained away from the walls only fits the centre face, which has no wall: it is never placed.
+        assert!(find_placements(&model, 1, &graph, true).is_empty());
+    }
+
+    #[test]
+    fn disagreeing_wall_sides_only_keep_the_block_against_a_wall() {
+        // Two instances with the wall at +y, two at -x (side 1 of a face whose side 0 runs along -x).
+        let model = cabinet_model(&[("[2]", "[1, 0]", 2), ("[1]", "[-1, 0]", 2), ("[]", "[1, 0]", 1)]);
+        assert_eq!(model.walls.get("Cabinet"), Some(&WallRule::AnyWall));
+        assert_eq!(model.warnings.len(), 1);
+        assert!(model.warnings[0].1.contains("+y 2, -x 2"), "{}", model.warnings[0].1);
+        assert!(find_placements(&model, 2, &grid3(), true).is_empty());
+    }
+
+    #[test]
+    fn blocks_mostly_away_from_walls_are_free_standing() {
+        let model = cabinet_model(&[("[2]", "[1, 0]", 1), ("[]", "[1, 0]", 1)]);
+        assert!(model.walls.is_empty());
+        assert_eq!(find_placements(&model, 1, &grid3(), true).len(), 1);
     }
 
     #[test]

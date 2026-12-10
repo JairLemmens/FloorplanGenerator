@@ -258,7 +258,8 @@ The general quad queries the layout needs live on `QuadMeshOps` in `topology/ops
    - each cell's boundary sides equal the face's boundary sides (pattern-open may land on closed,
      but a window side must be open in the pattern);
    - the trained signatures are allowed;
-   - every link matches.
+   - every link matches;
+   - a wall-bound block keeps its back to a wall (see [Wall-bound blocks](#wall-bound-blocks)).
    Identical cell sets are merged; their rotations are kept as alternatives.
 3. **One attempt:**
    - Apply the fixed placements.
@@ -277,6 +278,26 @@ The general quad queries the layout needs live on `QuadMeshOps` in `topology/ops
    - The result therefore depends only on the seed, not on the thread count.
 5. **Result.** One of each placement's valid rotation sets is chosen at random (separate stream),
    tiles are written per face, and the post-solve checks fill `constraint_errors`.
+
+### Wall-bound blocks
+
+With v3 frames, the loader learns from the sample which blocks stand against a wall, and which side is their back
+(`WfcModel::walls`). Each pattern's closed sides are turned into block coordinates through its frames
+(`side_normal`: side `s` of a cell whose side 0 runs along `dir` faces `dir` turned by 90° · s − 90°), and instances
+are weighted by `count`.
+
+- A block is **wall-bound** when more than half of its instances touch a wall.
+- **`WallRule::Back(q)`**: every wall-touching instance had a wall on block side `q` (0 = +x, 1 = +y, 2 = −x, 3 = −y).
+  A placement must put that side on a closed side: every cell trained with its back to a wall keeps it there, and a
+  pattern trained away from the walls needs at least one cell's back on a wall (it is usually never placed).
+- **`WallRule::AnyWall`**: the instances disagree. The block only has to touch a wall, and the model gets a warning
+  (`WfcModel::warnings`), which `layout_mesh` copies into `boundary_errors` for blocks in the quota.
+
+In the current model: Cabinet +y, Kitchen_Small −x (the tap side), Toilet, Washtable_small and Bed_large −y. Bath is
+`AnyWall` (long side at −x twice, +x once; its mesh is symmetric in x). Tables, Couch and Reading_chair are
+free-standing. The check runs per rotation set, so the rotation picked for the result always has the back on a wall.
+`cabinets_are_trained_with_their_back_to_a_wall` and `v3_model_learns_a_consistent_back_for_wall_blocks` check the
+sample.
 
 ## Changes from the Python solver
 
@@ -330,7 +351,7 @@ Python diagnostic can be re-exported from the solver node's `out` output.
 
 **Planned:**
 1. Frame fit in Rust: a rigid transform per placed assembly and the placed toon mesh. The Rust
-   loader does not read `assets` and `frames` yet.
+   loader reads only the frame directions (for the wall rules), not the frame points or `assets`.
 2. Manual placements as locks: a user-placed block is snapped to the nearest valid placement,
    fixed, and counted toward its quota. The solver already accepts fixed placements.
 3. pyo3 and wasm bindings (`WfcModel`, `layout_domain`, `layout_mesh`), and stubs in

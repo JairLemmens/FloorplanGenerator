@@ -114,6 +114,11 @@ pub fn layout_mesh(mesh: &mut QuadMesh, model: &WfcModel, params: &LayoutParams)
         }
     }
     priority.retain(|&c| quota[c] > 0);
+    for (block, warning) in &model.warnings {
+        if model.patterns.iter().any(|p| p.block_name == *block && quota[p.category] > 0) {
+            boundary_errors.push(warning.clone());
+        }
+    }
 
     let mut placements: Vec<Placement> = Vec::new();
     for (pi, pat) in model.patterns.iter().enumerate() {
