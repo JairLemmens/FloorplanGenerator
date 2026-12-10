@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use opengeometry::geometry::poly2d::Pt2;
 
 use super::mesh::{EdgeTable, Quads};
-use super::polyline::{distance, lerp, midpoint, point_segment_distance, ring_corners, ring_edges, turn};
+use super::polyline::{distance, lerp, midpoint, point_segment_distance};
 use super::types::{EPS, QParams, Region};
 use super::union_find::UnionFind;
 
@@ -163,22 +163,13 @@ struct Context<'a> {
     domain_edges: Vec<(Pt2, Pt2)>,
     /// Sharp corners of the domain, which mesh vertices must keep.
     corners: Vec<Pt2>,
-    /// Interior walls (region boundaries inside the domain): segments the mesh must keep edges along.
-    walls: Vec<(Pt2, Pt2)>,
-    /// Corners and junctions of the walls, which mesh vertices must keep.
-    wall_corners: Vec<Pt2>,
     hausdorff_tol: f64,
     corner_tol: f64,
 }
 
 impl Context<'_> {
-    fn on_wall(&self, p: Pt2) -> bool {
-        self.walls.iter().any(|&(a, b)| point_segment_distance(p, a, b) < self.hausdorff_tol)
-    }
-
-    /// A candidate is acceptable if it is manifold, not inverted, its
-    /// boundary stays within the Hausdorff tolerance of the domain, and every
-    /// wall still lies on mesh edges.
+    /// A candidate is acceptable if it is manifold, not inverted, and its
+    /// boundary stays within the Hausdorff tolerance of the domain.
     fn accepts(&self, mesh: &Quads) -> bool {
         let p = self.params;
         if !mesh.is_manifold() || mesh.min_det() <= EPS * p.l_tar * p.l_tar {
@@ -189,42 +180,22 @@ impl Context<'_> {
             .boundary_edges()
             .map(|(a, b)| (mesh.pts[a], mesh.pts[b]))
             .collect();
-        if drifts_beyond(&self.domain_edges, &boundary, self.hausdorff_tol)
-            || drifts_beyond(&boundary, &self.domain_edges, self.hausdorff_tol)
-        {
-            return false;
-        }
-        if self.walls.is_empty() {
-            return true;
-        }
-        let t = self.hausdorff_tol;
-        let along: Vec<_> = edges
-            .edges
-            .iter()
-            .map(|&((a, b), _)| (mesh.pts[a], mesh.pts[b]))
-            .filter(|&(a, b)| {
-                self.walls
-                    .iter()
-                    .any(|&(c, d)| point_segment_distance(a, c, d) < t && point_segment_distance(b, c, d) < t)
-            })
-            .collect();
-        !drifts_beyond(&self.walls, &along, t)
+        !drifts_beyond(&self.domain_edges, &boundary, self.hausdorff_tol)
+            && !drifts_beyond(&boundary, &self.domain_edges, self.hausdorff_tol)
     }
 
     /// Apply the first chord operation that yields an acceptable mesh.
     fn step(&self, mesh: &Quads, collapse: bool) -> Option<Quads> {
         let p = self.params;
         let edges = mesh.edge_table();
-        let mut boundary = edges.boundary_vertices(mesh.pts.len());
+        let boundary = edges.boundary_vertices(mesh.pts.len());
         let mut feature = edges.feature_vertices(mesh, p.straight_tol);
         for (v, f) in feature.iter_mut().enumerate() {
-            let near = |cs: &[Pt2]| cs.iter().any(|&c| distance(mesh.pts[v], c) < self.corner_tol);
-            *f |= boundary[v] && near(&self.corners);
-            // vertices on a wall collapse like boundary vertices; its corners and junctions stay
-            if !self.walls.is_empty() && self.on_wall(mesh.pts[v]) {
-                boundary[v] = true;
-                *f |= near(&self.wall_corners);
-            }
+            let at_corner = self
+                .corners
+                .iter()
+                .any(|&c| distance(mesh.pts[v], c) < self.corner_tol);
+            *f |= boundary[v] && at_corner;
         }
         let mut chords = open_chords(mesh, &edges);
         if collapse {
@@ -246,38 +217,12 @@ impl Context<'_> {
 }
 
 /// Collapse narrow chords and split wide ones towards the target edge length.
-pub fn simplify(mesh: Quads, region: &Region, p: &QParams, tol: f64) -> Quads {
-    simplify_with_walls(mesh, region, &[], p, tol)
-}
-
-/// `simplify` that keeps the edges of `walls` (closed rings, e.g. the regions the mesh was laid
-/// out over): their sides inside the domain stay on mesh edges, their corners stay mesh vertices.
-/// Sides on the domain boundary are kept by `simplify` already.
-pub fn simplify_with_walls(mut mesh: Quads, region: &Region, walls: &[Vec<Pt2>], p: &QParams, tol: f64) -> Quads {
-    let domain_edges: Vec<_> = region.edges().collect();
-    let hausdorff_tol = p.hausdorff_tol.unwrap_or(tol);
-    let on_domain = |q: Pt2| domain_edges.iter().any(|&(a, b)| point_segment_distance(q, a, b) < hausdorff_tol);
-    let mut wall_segs: Vec<(Pt2, Pt2)> = Vec::new();
-    let mut wall_corners = Vec::new();
-    for ring in walls {
-        for (a, b) in ring_edges(ring) {
-            let interior = !(on_domain(a) && on_domain(b) && on_domain(midpoint(a, b)));
-            let seen = wall_segs.iter().any(|&(c, d)| {
-                (distance(a, c) < tol && distance(b, d) < tol) || (distance(a, d) < tol && distance(b, c) < tol)
-            });
-            if interior && !seen && distance(a, b) > tol {
-                wall_segs.push((a, b));
-            }
-        }
-        wall_corners.extend(ring_corners(ring).filter(|&(a, q, b)| turn(a, q, b).abs() > EPS).map(|(_, q, _)| q));
-    }
+pub fn simplify(mut mesh: Quads, region: &Region, p: &QParams, tol: f64) -> Quads {
     let ctx = Context {
         params: p,
+        domain_edges: region.edges().collect(),
         corners: region.corners(EPS),
-        domain_edges,
-        walls: wall_segs,
-        wall_corners,
-        hausdorff_tol,
+        hausdorff_tol: p.hausdorff_tol.unwrap_or(tol),
         corner_tol: tol,
     };
     for _ in 0..p.max_outer_iter {
