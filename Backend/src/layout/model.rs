@@ -125,6 +125,9 @@ pub struct WfcModel {
     pub categories: Vec<String>,
     /// Wall rule per wall-bound block (by block name); empty without v3 frames.
     pub walls: HashMap<String, WallRule>,
+    /// Blocks that line up along a wall (sorted): single-cell, with a [`WallRule::Back`], and seen side by side in the
+    /// sample. The solver places them in runs along a wall, all with the same orientation.
+    pub wall_runs: Vec<String>,
     /// `(block, message)`: problems with the sample that do not stop the model from loading, such as a wall-bound
     /// block whose instances disagree on which side goes against the wall.
     pub warnings: Vec<(String, String)>,
@@ -174,6 +177,7 @@ impl WfcModel {
             patterns: Vec::new(),
             categories: Vec::new(),
             walls: HashMap::new(),
+            wall_runs: Vec::new(),
             warnings: Vec::new(),
         };
         for name in names.iter().map(String::as_str).chain([EMPTY]) {
@@ -316,6 +320,16 @@ impl WfcModel {
                 p.back_side = dirs.iter().map(|&d| Some((q + 5 - d) % 4)).collect();
             }
         }
+        for (name, rule) in &self.walls {
+            if !matches!(rule, WallRule::Back(_)) {
+                continue;
+            }
+            let mut cells = self.patterns.iter().filter(|p| p.block_name == *name).map(|p| p.cells.as_slice());
+            if cells.clone().all(|c| c.len() == 1) && cells.any(|c| self.edge_compatible(c[0].tile, c[0].tile)) {
+                self.wall_runs.push(name.clone());
+            }
+        }
+        self.wall_runs.sort();
     }
 
     /// Wall rule of the block of pattern `pi`, if the block is wall-bound.

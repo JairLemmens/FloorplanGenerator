@@ -265,6 +265,7 @@ The general quad queries the layout needs live on `QuadMeshOps` in `topology/ops
    - Apply the fixed placements.
    - For each category in priority order, place assemblies until its quota is met or nothing
      fits. Each pick chooses a block uniformly, then one of its positions uniformly.
+   - Extend every wall run along its wall while there is room (see [Wall runs](#wall-runs)).
    - With `fill`, keep placing, weighted towards under-represented categories.
    - A placement is feasible when its faces are free, every edge contact with already placed
      tiles was seen in the sample (both directions), and every diagonal contact around it was
@@ -298,6 +299,24 @@ In the current model: Cabinet +y, Kitchen_Small −x (the tap side), Toilet, Was
 free-standing. The check runs per rotation set, so the rotation picked for the result always has the back on a wall.
 `cabinets_are_trained_with_their_back_to_a_wall` and `v3_model_learns_a_consistent_back_for_wall_blocks` check the
 sample.
+
+### Wall runs
+
+Blocks in `WfcModel::wall_runs` line up along a wall. These are wall-bound, single-cell blocks with a `Back` rule
+that the sample shows side by side; in the current model that is only Cabinet.
+
+- **Partners.** Two placements are partners when they sit on neighbouring faces with their backs on the same wall:
+  the wall continues across side `b + 1` of the face (the neighbour's back is then its side `gs + 1`) or across side
+  `b + 3` (its side `gs + 3`), and the two back sides bend by at most 20° (`MAX_RUN_BEND_DEG`).
+- **Picking.** For a category with wall-run placements, the solver first picks one that continues a run already
+  placed, then one that starts a run with a free partner face, and only then falls back to the usual pick.
+- **Feasibility.** Two cells of the same wall-run block may only touch as partners. So a run never turns a corner
+  (the sample never has two cabinets diagonal to each other either), no cabinet stands in front of another, and
+  touching cabinets all face the same way.
+- **Extending.** After the quotas, runs of the requested categories are extended along their walls until a corner,
+  an opening, other furniture or a bend stops them. This can place more than the quota.
+
+`cabinets_fill_a_wall_all_facing_the_same_way` checks a closed 4 × 3 room.
 
 ## Changes from the Python solver
 

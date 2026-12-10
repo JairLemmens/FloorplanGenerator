@@ -10,7 +10,7 @@ use floorplan_backend::layout::placements::find_placements;
 use floorplan_backend::layout::{Layout, LayoutParams, layout_domain, layout_mesh};
 use floorplan_backend::quads::mesh::Quads;
 use floorplan_backend::quads::types::QuadMesh;
-use floorplan_backend::topology::ops::TopologyOps;
+use floorplan_backend::topology::ops::{QuadMeshOps, TopologyOps};
 use opengeometry::geometry::poly2d::Pt2;
 use serde_json::Value;
 
@@ -254,6 +254,34 @@ fn v3_model_learns_a_consistent_back_for_wall_blocks() {
     }
     // The v2 model has no frames: no wall rules, so the Python parity above is unaffected.
     assert!(model().walls.is_empty());
+}
+
+#[test]
+fn cabinets_fill_a_wall_all_facing_the_same_way() {
+    // A closed 4 x 3 room of 1.2 m cells (no windows), one cabinet asked for: the solver starts a run where it can grow
+    // and extends it along the wall to both corners, every cabinet with its back on that wall.
+    let model = WfcModel::from_path(&format!("{DIR}/WFC_template_v3.json")).unwrap();
+    assert_eq!(model.wall_runs, ["Cabinet"]);
+    let grid: Vec<Vec<Pt2>> = (0..=4).map(|i| (0..=3).map(|j| Pt2::new(1.2 * i as f64, 1.2 * j as f64)).collect()).collect();
+    for seed in 0..10 {
+        let mut mesh = Quads::from_grid(&grid).to_mesh();
+        let params = LayoutParams { quotas: vec![("Storage".into(), 1)], seed, ..LayoutParams::default() };
+        let layout = layout_mesh(&mut mesh, &model, &params).unwrap();
+        let mut normals = BTreeSet::new();
+        let mut faces = Vec::new();
+        for a in &layout.assemblies {
+            assert_eq!(a.block_name, "Cabinet", "seed {seed}");
+            let back = model.patterns[a.pattern].back_side[0].unwrap() as usize;
+            let side = (back + a.rotations[0]) % 4;
+            let p = mesh.face_points(layout.face_ids[a.cells[0]]).unwrap();
+            let (u, v) = (p[side], p[(side + 1) % 4]);
+            // outward normal of a counter-clockwise face's side, rounded to a unit axis
+            normals.insert(((v.z - u.z).signum() as i32 * ((v.z - u.z).abs() > 1e-9) as i32, (u.x - v.x).signum() as i32 * ((u.x - v.x).abs() > 1e-9) as i32));
+            faces.push(a.cells[0]);
+        }
+        assert_eq!(normals.len(), 1, "seed {seed}: cabinets face different ways: {normals:?}");
+        assert!(faces.len() == 3 || faces.len() == 4, "seed {seed}: a run fills a whole wall (3 or 4 cells), got {faces:?}");
+    }
 }
 
 #[test]

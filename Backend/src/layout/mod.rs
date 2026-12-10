@@ -21,7 +21,7 @@ use self::graph::FaceGraph;
 use self::model::WfcModel;
 use self::placements::{Placement, find_placements};
 use self::rng::Rng;
-use self::solver::{Problem, solve};
+use self::solver::{Problem, solve, wall_runs};
 
 #[derive(Debug)]
 pub enum LayoutError {
@@ -136,7 +136,12 @@ pub fn layout_mesh(mesh: &mut QuadMesh, model: &WfcModel, params: &LayoutParams)
         placements.extend(found);
     }
 
-    let problem = Problem { model, graph: &graph, placements: &placements, quota: quota.clone(), priority, fixed: Vec::new(), fill: params.fill };
+    let points: Vec<Vec<Pt2>> = graph.ids.iter().map(|&id| mesh.face_points(id).unwrap_or_default()).collect();
+    if points.iter().any(|p| p.len() != 4) {
+        return Err(LayoutError::Mesh("target mesh must contain quads only".into()));
+    }
+    let runs = wall_runs(model, &graph, &points, &placements);
+    let problem = Problem { model, graph: &graph, placements: &placements, quota: quota.clone(), priority, fixed: Vec::new(), fill: params.fill, runs };
     let best = solve(&problem, params.seed, params.max_attempts);
 
     let mut tiles = vec![model.empty; n];
