@@ -28,7 +28,7 @@ room polygon ──► quad mesh ──► face graph ──► placements ─�
 | Term | Meaning |
 |---|---|
 | **Face** | One quad of the room mesh. Every face holds one tile. |
-| **Tile** | What is on a face: `Bed_top_left`, `Cabinet`, `Free` (clearance), `Empty`, ... |
+| **Tile** | What is on a face: `Bed_top`, `Cabinet`, `Free` (clearance), `Empty`, ... |
 | **Assembly / pattern** | A connected group of tiles that is placed as a whole, such as the 6 bed tiles. Each pattern belongs to one block (`block_name`) and one category. |
 | **Category** | What quotas count, such as `Bed_large`, `Storage` or `Reading_spot`. Several patterns and blocks can share one category. |
 | **Quota** | How many assemblies of each category to place, for example `{"Bed_large": 1, "Storage": 3}`. Their order is the priority. |
@@ -181,7 +181,7 @@ in block coordinates:
   burners, sink, bowl and tap.
 
 Vertices are not shared between parts, so faces render flat-shaded. All 14 current assets
-together have 865 faces (Kitchen_Small 133, Kitchen_corner 159).
+together have 895 faces (Kitchen_Small 133, Kitchen_corner 159, Bed_large 66).
 
 ### Adding detail to an asset
 
@@ -216,7 +216,9 @@ let layout = layout_mesh(&mut mesh, &model, &params)?;
 `Layout` contains:
 - `face_ids`, which map face index to mesh `Id`;
 - `tiles` and `rotations` per face;
-- `assemblies`: block, category, cells, tiles and per-cell rotations;
+- `walls`: the wall (closed) sides of every face, as a bitmask;
+- `assemblies`: block, category, cells, tiles, per-cell rotations, and per cell the face side the block's back
+  stands against (`backs`, when it is on a wall), for snapping the drawn block to the wall;
 - `status`, `boundary_errors` (unknown categories, assemblies with no valid position) and
   `constraint_errors` (quota shortfalls, and "Empty diagonal never seen" warnings).
 

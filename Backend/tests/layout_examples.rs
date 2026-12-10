@@ -196,16 +196,46 @@ fn layout_domain_meshes_the_room_like_grasshopper() {
 #[test]
 fn v3_model_with_assets_has_the_same_assemblies() {
     // The v3 sample has since been corrected (kitchens turned, bedrooms split off), so pattern
-    // order and closed sides differ from the v2 fixture; the assemblies themselves must not.
+    // order and closed sides differ from the v2 fixture; the assemblies themselves must not,
+    // except Bed_large, which was redesigned (see `v3_bed_is_three_cells_wide`).
     let v2 = model();
     let v3 = WfcModel::from_path(&format!("{DIR}/WFC_template_v3.json")).unwrap();
     assert_eq!(v2.categories, v3.categories);
     let shapes = |m: &WfcModel| {
-        let mut s: Vec<String> = m.patterns.iter().map(|p| format!("{} {:?}", p.block_name, p.links)).collect();
+        let mut s: Vec<String> = m
+            .patterns
+            .iter()
+            .filter(|p| p.block_name != "Bed_large")
+            .map(|p| format!("{} {:?}", p.block_name, p.links))
+            .collect();
         s.sort();
         s
     };
     assert_eq!(shapes(&v2), shapes(&v3));
+}
+
+#[test]
+fn v3_bed_is_three_cells_wide() {
+    // Bed_large: head row side table / bed / side table, foot row of three, so 3 × 2 cells with
+    // 7 shared sides. The head row stands against a wall in every trained pattern.
+    let v3 = read("WFC_template_v3.json");
+    let mut seen = 0;
+    for p in v3["patterns"].as_array().unwrap() {
+        if p["block_name"] != "Bed_large" {
+            continue;
+        }
+        seen += 1;
+        let cells = p["cells"].as_array().unwrap();
+        assert_eq!(cells.len(), 6);
+        assert_eq!(p["links"].as_array().unwrap().len(), 7);
+        for c in cells {
+            let tile = c["tile"].as_str().unwrap();
+            if tile == "Bed_top" || tile.starts_with("Bed_side") {
+                assert!(!c["closed"].as_array().unwrap().is_empty(), "{tile} is not against a wall");
+            }
+        }
+    }
+    assert!(seen > 0);
 }
 
 #[test]

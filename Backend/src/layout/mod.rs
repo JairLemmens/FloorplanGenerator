@@ -75,6 +75,9 @@ pub struct PlacedAssembly {
     pub tiles: Vec<String>,
     /// Rotation of every cell: pattern side `s` lies on face side `(s + r) % 4`.
     pub rotations: Vec<usize>,
+    /// Per cell: the face side the block's back lies on, when it is on a wall (see `model::WallRule::Back`); for
+    /// snapping the drawn block to the wall.
+    pub backs: Vec<Option<usize>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -84,6 +87,8 @@ pub struct Layout {
     /// Tile per face (`Empty` where nothing is placed).
     pub tiles: Vec<String>,
     pub rotations: Vec<usize>,
+    /// Wall (closed) sides of every face, as a bitmask (bit `i`: side `i`).
+    pub walls: Vec<u8>,
     pub assemblies: Vec<PlacedAssembly>,
     pub status: String,
     pub boundary_errors: Vec<String>,
@@ -165,6 +170,9 @@ pub fn layout_mesh(mesh: &mut QuadMesh, model: &WfcModel, params: &LayoutParams)
                     group_of[pl.cells[k]] = Some(gi);
                 }
                 per_category[pl.category] += 1;
+                let backs = model.patterns[pl.pattern].back_side.iter().enumerate()
+                    .map(|(k, b)| b.map(|s| (s as usize + rots[k]) % 4).filter(|&s| graph.closed[pl.cells[k]] & (1 << s) != 0))
+                    .collect();
                 assemblies.push(PlacedAssembly {
                     pattern: pl.pattern,
                     block_name: model.patterns[pl.pattern].block_name.clone(),
@@ -172,6 +180,7 @@ pub fn layout_mesh(mesh: &mut QuadMesh, model: &WfcModel, params: &LayoutParams)
                     cells: pl.cells.clone(),
                     tiles: pl.tiles.iter().map(|&t| model.tile_name(t).to_string()).collect(),
                     rotations: rots,
+                    backs,
                 });
             }
             for (fi, &a) in tiles.iter().enumerate() {
@@ -215,6 +224,7 @@ pub fn layout_mesh(mesh: &mut QuadMesh, model: &WfcModel, params: &LayoutParams)
         face_ids: graph.ids.clone(),
         tiles: tiles.iter().map(|&t| model.tile_name(t).to_string()).collect(),
         rotations,
+        walls: graph.closed.clone(),
         assemblies,
         status,
         boundary_errors,
