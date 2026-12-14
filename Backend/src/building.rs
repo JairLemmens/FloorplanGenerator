@@ -466,7 +466,7 @@ impl Building {
 
                 let mut candidate_index = index;
 
-                for _ in 0..4 {
+                for _ in 0..10 {
                     if visited(&layer_joints, layer_ref) {
                         break;
                     }
