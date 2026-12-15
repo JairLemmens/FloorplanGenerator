@@ -6,6 +6,7 @@ use crate::construction::construction_set::ConstructionSet;
 use crate::construction::construction_layer::ConstructionLayer;
 use crate::base_types::{Id, Joint, JointType, ConstructionRef, EdgeOffsets, LayerGeometry, Frame, FaceJoints};
 use crate::utils::*;
+use opengeometry::geometry::poly2d::Pt2;
 
 
 pub struct Building {
@@ -134,7 +135,7 @@ impl Building {
         let joint_frame =Frame::from_origin_normal(edge_point, joint_edge_dir);
 
         // Everything in this scope is read-only.
-        let (face0_edge_idx, face1_edge_idx, face0_reversed, face1_reversed, n0, n1, p01, p02, p11, p12, parallel_offset, face0_on_face1_positive_side) =
+        let (face0_edge_idx, face1_edge_idx, face0_reversed, face1_reversed, n0, n1, p01, p02, p11, p12, parallel_offset, face0_on_face1_positive_side, m1, e11, e12, z1_min, z1_max) =
         {
             let face0 = self.topology.face(face0_id).unwrap();
             let group0 = self.construction_set.layer_group(face0.layer_group_id.unwrap()).unwrap();
@@ -195,9 +196,24 @@ impl Building {
             let m1 = normalize_2d(project_vector_to_frame(&joint_frame, &face1_normal));
             let face0_on_face1_positive_side = -(n0.x * m1.x + n0.z * m1.z) > 0.0;
 
+            // The end of face1's layer at this edge, where its joints so far have left it.
+            let o1_inner = face1.inner_edge_offsets[layer1_idx][face1_edge_idx];
+            let o1_outer = face1.outer_edge_offsets[layer1_idx][face1_edge_idx];
+            let e11 = Pt2::new(p11.x + n1.x * o1_inner, p11.z + n1.z * o1_inner);
+            let e12 = Pt2::new(p12.x + n1.x * o1_outer, p12.z + n1.z * o1_outer);
+
+            // Face1's full thickness, measured along its normal from the joint edge.
+            let (z1_min, z1_max) = group1.layers.iter().zip(group1.layer_offsets.iter()).fold(
+                (f64::INFINITY, f64::NEG_INFINITY),
+                |(lo, hi), (id, offset)| {
+                    let thickness = self.construction_set.layer(*id).unwrap().thickness;
+                    (lo.min(*offset), hi.max(offset + thickness))
+                },
+            );
+
             assert!((n0.x * n0.x + n0.z * n0.z - 1.0).abs() < 1e-9);
             assert!((n1.x * n1.x + n1.z * n1.z - 1.0).abs() < 1e-9);
-            (face0_edge_idx, face1_edge_idx, face0_reversed, face1_reversed, n0, n1, p01, p02, p11, p12, parallel_offset, face0_on_face1_positive_side)
+            (face0_edge_idx, face1_edge_idx, face0_reversed, face1_reversed, n0, n1, p01, p02, p11, p12, parallel_offset, face0_on_face1_positive_side, m1, e11, e12, z1_min, z1_max)
 
         };
 
@@ -274,8 +290,35 @@ impl Building {
 
             // Face0's layer stops at the surface of face1's layer that faces it:
             // inner (p01 line) and outer (p02 line) both meet that one surface.
+            //
+            // When the faces meet at more than 90 degrees, face0 lies behind face1's
+            // edge, where face1 has no material: there it stops at the end of face1's
+            // layer instead, as long as it meets that end within face1's thickness.
+            // Near 90 degrees it passes beside face1's end and the side surface is used.
             JointType::Butt => {
-                if face0_on_face1_positive_side {
+                let end_dir = Pt2::new(e12.x - e11.x, e12.z - e11.z);
+                let within_face1 = |p: Pt2| {
+                    let z = p.x * m1.x + p.z * m1.z;
+                    z >= z1_min - 1e-9 && z <= z1_max + 1e-9
+                };
+                let on_end = if _dot < 0.0 {
+                    match (
+                        line_intersection_2d(p01, n0, e11, end_dir),
+                        line_intersection_2d(p02, n0, e11, end_dir),
+                    ) {
+                        (Some(a), Some(b)) if within_face1(a) && within_face1(b) => Some((
+                            offset_from_intersection(a, p01, n0),
+                            offset_from_intersection(b, p01, n0),
+                        )),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                if let Some((inner, outer)) = on_end {
+                    (inner, outer, None)
+                } else if face0_on_face1_positive_side {
                     (
                         offset_from_intersection(i12, p01, n0),
                         offset_from_intersection(i22, p01, n0),
