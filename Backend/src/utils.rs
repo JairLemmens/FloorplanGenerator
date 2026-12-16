@@ -119,39 +119,82 @@ pub fn offset_per_segments(corners: &[Pt2], offsets: &[f64]) -> Result<Vec<Pt2>,
         offset_dirs.push(Pt2::new(ty, -tx));
     }
 
-    let mut result = Vec::with_capacity(count);
+    // The points where edge `a` ends and edge `b` starts. `vertex` is the corner
+    // the jog is placed at when the two edges are (nearly) parallel.
+    let joint_points = |a: usize, b: usize, vertex: usize| -> Result<Vec<Pt2>, String> {
+        let pa = Pt2::new(corners[vertex].x + offset_dirs[a].x * offsets[a],
+            corners[vertex].z + offset_dirs[a].z * offsets[a]);
+        let pb = Pt2::new(corners[vertex].x + offset_dirs[b].x * offsets[b],
+            corners[vertex].z + offset_dirs[b].z * offsets[b]);
 
-    for n in 0..count {
-        let n1 = (n + 1) % count;
-
-        let offset_a = offsets[n];
-        let offset_b = offsets[n1];
-
-        let p1 = Pt2::new(corners[n].x + offset_dirs[n].x * offset_a,
-            corners[n].z + offset_dirs[n].z * offset_a);
-
-        let p2 = Pt2::new(corners[n1].x + offset_dirs[n1].x * offset_b,
-            corners[n1].z + offset_dirs[n1].z * offset_b);
-
-        let tangent_dot = tangents[n].x * tangents[n1].x + tangents[n].z * tangents[n1].z;
+        let tangent_dot = tangents[a].x * tangents[b].x + tangents[a].z * tangents[b].z;
         if tangent_dot > 0.9 {
-            if (offset_a - offset_b).abs() > 1e-6 {
-                let p1 = Pt2::new(corners[n1].x + offset_dirs[n].x * offset_a,
-                    corners[n1].z + offset_dirs[n].z * offset_a);
-                result.push(p1);
+            if (offsets[a] - offsets[b]).abs() > 1e-6 {
+                Ok(vec![pa, pb])
+            } else {
+                Ok(vec![pb])
             }
-            result.push(p2);
-            
         } else {
             // Intersect the two offset lines.
-            if let Some(point) = line_intersection_2d(p1,tangents[n],p2,tangents[n1]) {
-                result.push(point);
-            } else {
-                return Err("Failed intersection".to_string());
+            let p1 = Pt2::new(corners[a].x + offset_dirs[a].x * offsets[a],
+                corners[a].z + offset_dirs[a].z * offsets[a]);
+            match line_intersection_2d(p1, tangents[a], pb, tangents[b]) {
+                Some(point) => Ok(vec![point]),
+                None => Err("Failed intersection".to_string()),
+            }
+        }
+    };
+
+    // Edges still in the outline, in order. An edge whose offset line has been
+    // overtaken by its neighbours' (its start lies past its end) is dropped and
+    // the neighbours are joined directly; otherwise the outline folds back on itself.
+    // If dropping edges would leave fewer than three, the offsets do not describe a
+    // real outline; the unrepaired result is returned, as before this repair existed.
+    let mut active: Vec<usize> = (0..count).collect();
+    let mut unrepaired: Option<Vec<Pt2>> = None;
+
+    loop {
+        let m = active.len();
+
+        // joints[k]: the points between active[k] and active[k + 1].
+        let mut joints = Vec::with_capacity(m);
+        for k in 0..m {
+            let a = active[k];
+            let b = active[(k + 1) % m];
+            match joint_points(a, b, b) {
+                Ok(points) => joints.push(points),
+                Err(e) => return unrepaired.map(Ok).unwrap_or(Err(e)),
+            }
+        }
+
+        let mut worst: Option<(usize, f64)> = None;
+        for k in 0..m {
+            let edge = active[k];
+            let start = *joints[(k + m - 1) % m].last().unwrap();
+            let end = joints[k][0];
+            let length = (end.x - start.x) * tangents[edge].x + (end.z - start.z) * tangents[edge].z;
+            if length < -1e-9 && worst.map_or(true, |(_, w)| length < w) {
+                worst = Some((k, length));
+            }
+        }
+
+        match worst {
+            Some((k, _)) => {
+                if unrepaired.is_none() {
+                    unrepaired = Some(joints.iter().flatten().copied().collect());
+                }
+                if m <= 3 {
+                    return Ok(unrepaired.unwrap());
+                }
+                active.remove(k);
+            }
+            None => {
+                // Same point order as before: the joint at the end of each edge,
+                // starting with the end of the first edge still in the outline.
+                return Ok(joints.into_iter().flatten().collect());
             }
         }
     }
-    Ok(result)
 }
 
 pub fn area_2d(points: &[Pt2]) -> f64 {

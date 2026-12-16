@@ -4,8 +4,10 @@ use std::collections::HashMap;
 use crate::topology::topology::Topology;
 use crate::construction::construction_set::ConstructionSet;
 use crate::construction::construction_layer::ConstructionLayer;
+use crate::construction::construction_layergroup::ConstructionLayerGroup;
 use crate::base_types::{Id, Joint, JointType, ConstructionRef, EdgeOffsets, LayerGeometry, Frame, FaceJoints};
 use crate::utils::*;
+use opengeometry::geometry::poly2d::Pt2;
 
 
 pub struct Building {
@@ -31,6 +33,12 @@ struct JointAssembly {
 fn priority_class(priority: f64) -> f64 {
     priority.trunc()
 }
+
+/// How far a joint between faces meeting at more than 90 degrees may move a layer's end from the joint edge, in
+/// multiples of the two faces' thicknesses together. Within it are the joints of such faces whose layers line up
+/// (up to about 150 degrees whatever their offsets); past it the layers' lines meet far from the joint because the
+/// faces are nearly in line and the layers lie at different offsets: the faces do not meet there.
+const JOINT_REACH: f64 = 2.0;
 
 impl Building {
     fn layer_from_ref(&self, r: LayerRef) -> &ConstructionLayer {
@@ -117,7 +125,9 @@ impl Building {
         face.geometry(&self.topology,&self.construction_set)
     }
 
-    pub fn apply_joint(&mut self,face0_idx: usize,face1_idx: usize,joint_edge_id: Id,layer0_idx: usize,layer1_idx: usize,mut joint_type: JointType,debug: bool,) {
+    /// Joins a layer of face0 to a layer of face1 at the joint edge. Returns false, changing nothing, when the two do not
+    /// meet near the edge (see JOINT_REACH): the caller then looks for another face to join to.
+    pub fn apply_joint(&mut self,face0_idx: usize,face1_idx: usize,joint_edge_id: Id,layer0_idx: usize,layer1_idx: usize,mut joint_type: JointType,debug: bool,) -> bool {
 
         let (joint_edge_vert0, joint_edge_vert1, face0_id, face1_id) = {
             let joint_edge = self.topology.edge(joint_edge_id).unwrap();
@@ -134,7 +144,7 @@ impl Building {
         let joint_frame =Frame::from_origin_normal(edge_point, joint_edge_dir);
 
         // Everything in this scope is read-only.
-        let (face0_edge_idx, face1_edge_idx, face0_reversed, face1_reversed, n0, n1, p01, p02, p11, p12, parallel_offset, face0_on_face1_positive_side) =
+        let (face0_edge_idx, face1_edge_idx, face0_reversed, face1_reversed, n0, n1, p01, p02, p11, p12, parallel_offset, face0_on_face1_positive_side, m1, e11, e12, z1_min, z1_max, reach) =
         {
             let face0 = self.topology.face(face0_id).unwrap();
             let group0 = self.construction_set.layer_group(face0.layer_group_id.unwrap()).unwrap();
@@ -195,9 +205,27 @@ impl Building {
             let m1 = normalize_2d(project_vector_to_frame(&joint_frame, &face1_normal));
             let face0_on_face1_positive_side = -(n0.x * m1.x + n0.z * m1.z) > 0.0;
 
+            // The end of face1's layer at this edge, where its joints so far have left it.
+            let o1_inner = face1.inner_edge_offsets[layer1_idx][face1_edge_idx];
+            let o1_outer = face1.outer_edge_offsets[layer1_idx][face1_edge_idx];
+            let e11 = Pt2::new(p11.x + n1.x * o1_inner, p11.z + n1.z * o1_inner);
+            let e12 = Pt2::new(p12.x + n1.x * o1_outer, p12.z + n1.z * o1_outer);
+
+            // A face's full thickness, measured along its normal from the joint edge.
+            let extent = |group: &ConstructionLayerGroup| group.layers.iter().zip(group.layer_offsets.iter()).fold(
+                (f64::INFINITY, f64::NEG_INFINITY),
+                |(lo, hi), (id, offset)| {
+                    let thickness = self.construction_set.layer(*id).unwrap().thickness;
+                    (lo.min(*offset), hi.max(offset + thickness))
+                },
+            );
+            let (z0_min, z0_max) = extent(group0);
+            let (z1_min, z1_max) = extent(group1);
+            let reach = JOINT_REACH * (z0_max - z0_min + z1_max - z1_min);
+
             assert!((n0.x * n0.x + n0.z * n0.z - 1.0).abs() < 1e-9);
             assert!((n1.x * n1.x + n1.z * n1.z - 1.0).abs() < 1e-9);
-            (face0_edge_idx, face1_edge_idx, face0_reversed, face1_reversed, n0, n1, p01, p02, p11, p12, parallel_offset, face0_on_face1_positive_side)
+            (face0_edge_idx, face1_edge_idx, face0_reversed, face1_reversed, n0, n1, p01, p02, p11, p12, parallel_offset, face0_on_face1_positive_side, m1, e11, e12, z1_min, z1_max, reach)
 
         };
 
@@ -228,7 +256,7 @@ impl Building {
                 face0.inner_edge_offsets[layer0_idx][face0_edge_idx] = offset;
                 face0.outer_edge_offsets[layer0_idx][face0_edge_idx] = offset;
 
-                return;
+                return true;
             }
         }
 
@@ -241,7 +269,7 @@ impl Building {
             (Some(i11), Some(i22), Some(i12), Some(i21)) => {
                 (i11, i22, i12, i21)
             }
-            _ => return,
+            _ => return true,
         };
 
         // A reversed candidate layer order means face1 is effectively seen from the other side.
@@ -274,8 +302,35 @@ impl Building {
 
             // Face0's layer stops at the surface of face1's layer that faces it:
             // inner (p01 line) and outer (p02 line) both meet that one surface.
+            //
+            // When the faces meet at more than 90 degrees, face0 lies behind face1's
+            // edge, where face1 has no material: there it stops at the end of face1's
+            // layer instead, as long as it meets that end within face1's thickness.
+            // Near 90 degrees it passes beside face1's end and the side surface is used.
             JointType::Butt => {
-                if face0_on_face1_positive_side {
+                let end_dir = Pt2::new(e12.x - e11.x, e12.z - e11.z);
+                let within_face1 = |p: Pt2| {
+                    let z = p.x * m1.x + p.z * m1.z;
+                    z >= z1_min - 1e-9 && z <= z1_max + 1e-9
+                };
+                let on_end = if _dot < 0.0 {
+                    match (
+                        line_intersection_2d(p01, n0, e11, end_dir),
+                        line_intersection_2d(p02, n0, e11, end_dir),
+                    ) {
+                        (Some(a), Some(b)) if within_face1(a) && within_face1(b) => Some((
+                            offset_from_intersection(a, p01, n0),
+                            offset_from_intersection(b, p01, n0),
+                        )),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                if let Some((inner, outer)) = on_end {
+                    (inner, outer, None)
+                } else if face0_on_face1_positive_side {
                     (
                         offset_from_intersection(i12, p01, n0),
                         offset_from_intersection(i22, p01, n0),
@@ -322,6 +377,17 @@ impl Building {
             }
         };
 
+        // Faces meeting at more than 90 degrees whose layers meet far from the joint do not meet: nearly in line, the
+        // layers at different offsets (one face's layers inside the other's, say) run side by side. Joining them would
+        // stretch both far past the joint, out of the building; leave them for another face.
+        let mut moves = [face0_inner, face0_outer].into_iter().chain(face1_offsets.into_iter().flat_map(|(i, o)| [i, o]));
+        if _dot < 0.0 && moves.any(|offset| offset.abs() > reach) {
+            if debug {
+                debug_log("  rejected: the layers meet too far from the joint");
+            }
+            return false;
+        }
+
         // Mutate only after every immutable borrow is gone.
         let face0 = self.topology.faces.get_mut(face0_id).unwrap();
 
@@ -335,7 +401,8 @@ impl Building {
             face1.outer_edge_offsets[layer1_idx][face1_edge_idx] = face1_outer;
             face1.joints[layer1_idx][face1_edge_idx] = Some(Joint { face_id: face0_id, layer_idx: layer0_idx });
         }
-    }  
+        true
+    }
 
     pub fn solve_joint(&mut self,joint_edge_id: Id, debug: bool) -> HashMap<LayerRef, LayerRef> {
         
@@ -475,6 +542,11 @@ impl Building {
 
                     candidate_index = (candidate_index as isize + if go_cw { -1 } else { 1 }).rem_euclid(assemblies.len() as isize) as usize;
 
+                    // Round the joint and back to the layer's own face: nothing to join to, the layer ends at the edge.
+                    if candidate_index == index {
+                        break;
+                    }
+
                     let flip_layers = scan_cw ^ (assemblies[index].is_ccw != assemblies[candidate_index].is_ccw);
 
                     let candidate = assemblies[candidate_index];
@@ -492,15 +564,15 @@ impl Building {
 
                     for candidate_layer_idx in indices {
 
-                        let candidate_layer = self.construction_set.layer(group.layers[candidate_layer_idx]).unwrap();     
+                        let candidate_layer = self.construction_set.layer(group.layers[candidate_layer_idx]).unwrap();
                         let candidate_ref = LayerRef {face_id: candidate.face_id, layer_idx: candidate_layer_idx,assembly_idx: candidate_index};
 
-                        let face_idx = joint_faces.iter().position(|id| *id == layer_ref.face_id).unwrap();                    
+                        let face_idx = joint_faces.iter().position(|id| *id == layer_ref.face_id).unwrap();
                         let candidate_face_idx = joint_faces.iter().position(|id| *id == candidate_ref.face_id).unwrap();
 
-                        // Higher priority -> butt.
+                        // Higher priority -> butt. A joint refused by apply_joint moves the walk on to the next face.
                         if candidate_layer.priority > layer_priority {
-                            self.apply_joint(
+                            if self.apply_joint(
                                 face_idx,
                                 candidate_face_idx,
                                 joint_edge_id,
@@ -508,11 +580,10 @@ impl Building {
                                 candidate_ref.layer_idx,
                                 JointType::Butt,
                                 debug,
-                            );
-                          
-                            layer_joints.insert(layer_ref, candidate_ref);
-
-                            found = true;
+                            ) {
+                                layer_joints.insert(layer_ref, candidate_ref);
+                                found = true;
+                            }
                             break;
                         }
 
@@ -533,7 +604,7 @@ impl Building {
                             let face_idx = joint_faces.iter().position(|id| *id == layer_ref.face_id).unwrap();
                             let candidate_face_idx = joint_faces.iter().position(|id| *id == candidate_ref.face_id).unwrap();
 
-                            self.apply_joint(
+                            if self.apply_joint(
                                 face_idx,
                                 candidate_face_idx,
                                 joint_edge_id,
@@ -541,44 +612,31 @@ impl Building {
                                 candidate_ref.layer_idx,
                                 JointType::Butt,
                                 debug,
-                            );
-
-                            layer_joints.insert(layer_ref, candidate_ref);
-
-                            found = true;
+                            ) {
+                                layer_joints.insert(layer_ref, candidate_ref);
+                                found = true;
+                            }
                             break;
                         }
 
                         let layer = self.layer_from_ref(layer_ref);
 
-                        if layer.joint_type == "miter_joint"
-                            && candidate_layer.joint_type == "miter_joint"
-                        {
-                            self.apply_joint(
-                                face_idx,
-                                candidate_face_idx,
-                                joint_edge_id,
-                                layer_ref.layer_idx,
-                                candidate_ref.layer_idx,
-                                JointType::Miter,
-                                debug,
-                            );
-                        } else {
-                            self.apply_joint(
-                                face_idx,
-                                candidate_face_idx,
-                                joint_edge_id,
-                                layer_ref.layer_idx,
-                                candidate_ref.layer_idx,
-                                JointType::DoubleButt,
-                                debug,
-                            );
-
-                            covered.insert(candidate_ref, layer_ref);
+                        let miter = layer.joint_type == "miter_joint" && candidate_layer.joint_type == "miter_joint";
+                        if self.apply_joint(
+                            face_idx,
+                            candidate_face_idx,
+                            joint_edge_id,
+                            layer_ref.layer_idx,
+                            candidate_ref.layer_idx,
+                            if miter { JointType::Miter } else { JointType::DoubleButt },
+                            debug,
+                        ) {
+                            if !miter {
+                                covered.insert(candidate_ref, layer_ref);
+                            }
+                            layer_joints.insert(layer_ref, candidate_ref);
+                            found = true;
                         }
-
-                        layer_joints.insert(layer_ref, candidate_ref);
-                        found = true;
                         break;
                     }
 
