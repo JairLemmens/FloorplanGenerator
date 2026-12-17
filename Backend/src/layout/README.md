@@ -228,6 +228,13 @@ let layout = layout_mesh(&mut mesh, &model, &params)?;
 
 The result therefore travels with the topology (`TopologyData` JSON).
 
+**Editing by hand.** `LayoutParams::fixed` places assemblies before solving (`FixedAssembly`: pattern, cells and
+rotations, as `assemblies` reports them). They count toward the quota and keep their rotation where it fits. One with
+no valid position, or one that does not fit next to the fixed assemblies before it, is dropped with a boundary error.
+To move or swap one assembly, fix the others and call
+`layout_candidates(&mut mesh, &model, &params, &[pattern])`. It returns every position and rotation where the
+pattern fits next to them, with the same face indices as `layout_mesh` gives for that mesh.
+
 **Coordinates.** The kernel's `Pt2` is `(x, z)` with Y up. Rhino `(X, Y)` maps to `Pt2::new(X, Y)`.
 `layout_mesh` makes all faces counter-clockwise first (`QuadMeshOps::orient_ccw`), which matches the
 training sample. To use a mesh that came from Rhino, weld it first:
@@ -237,7 +244,7 @@ training sample. To use a mesh that came from Rhino, weld it first:
 
 | File | Contents |
 |---|---|
-| `mod.rs` | `LayoutParams`, `Layout`, `layout_mesh`, `layout_domain`, writing results to the mesh |
+| `mod.rs` | `LayoutParams`, `Layout`, `layout_mesh`, `layout_candidates`, `layout_domain`, writing results to the mesh |
 | `model.rs` | `WfcModel`: JSON parsing, validation, tile ids, dense transition and limit tables |
 | `graph.rs` | `FaceGraph`: neighbours per face side, diagonals, closed/open sides (from `QuadMeshOps`) |
 | `placements.rs` | `find_placements`: every position and rotation where a pattern fits |

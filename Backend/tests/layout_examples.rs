@@ -7,7 +7,7 @@ use std::fs;
 use floorplan_backend::layout::graph::FaceGraph;
 use floorplan_backend::layout::model::{WallRule, WfcModel};
 use floorplan_backend::layout::placements::find_placements;
-use floorplan_backend::layout::{FixedAssembly, Layout, LayoutParams, layout_domain, layout_mesh};
+use floorplan_backend::layout::{FixedAssembly, Layout, LayoutParams, layout_candidates, layout_domain, layout_mesh};
 use floorplan_backend::quads::mesh::Quads;
 use floorplan_backend::quads::types::QuadMesh;
 use floorplan_backend::topology::ops::{QuadMeshOps, TopologyOps};
@@ -387,4 +387,36 @@ fn fixed_assemblies_of_categories_without_a_quota_are_placed() {
     assert_eq!(fixed_of(&layout.assemblies[0]), fixed_of(storage));
     assert_eq!(layout.assemblies.iter().filter(|a| a.category == "Storage").count(), 1);
     assert!(layout.assemblies.iter().any(|a| a.category == "Bed_large"), "{}", layout.status);
+}
+
+#[test]
+fn candidates_fit_next_to_the_fixed_assemblies() {
+    let case = read("case.json");
+    let model = WfcModel::from_path(&format!("{DIR}/WFC_template_v3.json")).unwrap();
+    let base = params(&case);
+    let mut mesh = case_mesh(&case);
+    let first = layout_mesh(&mut mesh, &model, &base).unwrap();
+    let graph = FaceGraph::new(&mesh, &base.windows, base.tolerance).unwrap();
+    assert!(first.assemblies.len() > 1, "{}", first.status);
+    for (k, a) in first.assemblies.iter().enumerate() {
+        let others: Vec<FixedAssembly> = first.assemblies.iter().enumerate().filter(|&(j, _)| j != k).map(|(_, b)| fixed_of(b)).collect();
+        let params = LayoutParams { fixed: others.clone(), ..base.clone() };
+        let cands = layout_candidates(&mut case_mesh(&case), &model, &params, &[a.pattern]).unwrap();
+        assert!(cands.iter().any(|c| fixed_of(c) == fixed_of(a)), "{} not among its own candidates", a.block_name);
+        for c in &cands {
+            assert_eq!(c.pattern, a.pattern);
+            if let Some(WallRule::Back(_)) = model.wall_rule(c.pattern) {
+                assert!(c.backs.iter().any(Option::is_some), "{} off the wall: {:?}", c.block_name, c.cells);
+            }
+            // placed there next to the others, it is kept as it is and the layout is valid
+            let mut fixed = others.clone();
+            fixed.push(fixed_of(c));
+            let p = LayoutParams { fixed, max_attempts: 1, ..base.clone() };
+            let l = layout_mesh(&mut case_mesh(&case), &model, &p).unwrap();
+            // the rules only: wall runs (v3 cabinets) grow past their quota
+            assert_valid(&l, &graph, &model, &LayoutParams { quotas: Vec::new(), ..p.clone() });
+            assert!(!l.boundary_errors.iter().any(|e| e.starts_with("Fixed assembly")), "{:?}", l.boundary_errors);
+            assert_eq!(fixed_of(&l.assemblies[others.len()]), fixed_of(c));
+        }
+    }
 }

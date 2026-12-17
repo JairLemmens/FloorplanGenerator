@@ -198,6 +198,21 @@ pub fn layout_mesh(mesh: &mut QuadMesh, model: &WfcModel, params: &LayoutParams)
     })
 }
 
+/// Every position and rotation where one of `patterns` fits next to the fixed assemblies of `params` (all placed): one
+/// entry per placement and rotation set, as [`layout_mesh`] reports assemblies, with the same face indices for the same
+/// mesh. For moving or swapping an assembly by hand: fix the others and ask where it can go.
+pub fn layout_candidates(mesh: &mut QuadMesh, model: &WfcModel, params: &LayoutParams, patterns: &[usize]) -> Result<Vec<PlacedAssembly>, LayoutError> {
+    let Prepared { graph, quota, priority, placements, runs, fixed, .. } = prepare(mesh, model, params, patterns)?;
+    let applied: Vec<usize> = fixed.iter().map(|(i, _)| *i).collect();
+    let problem = Problem { model, graph: &graph, placements: &placements, quota, priority, fixed: applied.clone(), fill: false, runs };
+    let wanted = (0..placements.len()).filter(|&i| patterns.contains(&placements[i].pattern));
+    Ok(feasible_after(&problem, &applied, wanted)
+        .into_iter()
+        .flat_map(|i| placements[i].rots.iter().map(move |r| (i, r.clone())))
+        .map(|(i, r)| placed(model, &graph, &placements[i], r))
+        .collect())
+}
+
 /// Placement `pl` with rotation set `rots`, as the solver reports it.
 fn placed(model: &WfcModel, graph: &FaceGraph, pl: &Placement, rots: Vec<usize>) -> PlacedAssembly {
     let backs = model.patterns[pl.pattern].back_side.iter().enumerate()
