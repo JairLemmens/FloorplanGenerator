@@ -298,6 +298,8 @@ are weighted by `count`.
 
 - A block is **wall-bound** when more than half of its instances touch a wall.
 - **`WallRule::Back(q)`**: every wall-touching instance had a wall on block side `q` (0 = +x, 1 = +y, 2 = −x, 3 = −y).
+  If several sides qualify (a block trained in a corner), the back is the one along the most cells, counted over the
+  instances. A long shower's long side wins over its end. On a tie, the lowest `q` wins.
   A placement must put that side on a closed side: every cell trained with its back to a wall keeps it there, and a
   pattern trained away from the walls needs at least one cell's back on a wall (it is usually never placed).
 - **`WallRule::AnyWall`**: the instances disagree. The block only has to touch a wall, and the model gets a warning
