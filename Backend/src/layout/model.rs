@@ -266,22 +266,25 @@ impl WfcModel {
 
     /// Wall rule per block from the patterns' frames and closed sides, weighted by `count`, and every cell's back side.
     fn learn_walls(&mut self) {
-        // block -> (instances, wall-touching instances, instances with a wall per block side)
-        let mut blocks: Vec<(String, u32, u32, [u32; 4])> = Vec::new();
+        // block -> (instances, wall-touching instances, instances with a wall per block side, cells on a wall per block
+        // side)
+        let mut blocks: Vec<(String, u32, u32, [u32; 4], [u32; 4])> = Vec::new();
         for p in &self.patterns {
             let Some(dirs) = &p.frame_dirs else { continue };
             let mut sides = [false; 4];
+            let mut cells = [0u32; 4];
             for (c, &d) in p.cells.iter().zip(dirs) {
                 for s in 0..4u8 {
                     if c.closed & (1 << s) != 0 {
                         sides[side_normal(d, s) as usize] = true;
+                        cells[side_normal(d, s) as usize] += 1;
                     }
                 }
             }
             let i = match blocks.iter().position(|b| b.0 == p.block_name) {
                 Some(i) => i,
                 None => {
-                    blocks.push((p.block_name.clone(), 0, 0, [0; 4]));
+                    blocks.push((p.block_name.clone(), 0, 0, [0; 4], [0; 4]));
                     blocks.len() - 1
                 }
             };
@@ -294,14 +297,21 @@ impl WfcModel {
                 if sides[q] {
                     b.3[q] += p.count;
                 }
+                b.4[q] += p.count * cells[q];
             }
         }
         const NAMES: [&str; 4] = ["+x", "+y", "-x", "-y"];
-        for (name, n, walled, per_side) in blocks {
+        for (name, n, walled, per_side, per_cells) in blocks {
             if walled * 2 <= n {
                 continue;
             }
-            let rule = match (0..4u8).find(|&q| per_side[q as usize] == walled) {
+            // the side every wall-touching instance has on a wall; of several (a block in a corner), the one along the
+            // most cells: a long shower's long side, not its end
+            let back = (0..4u8).filter(|&q| per_side[q as usize] == walled).fold(None, |best: Option<u8>, q| match best {
+                Some(b) if per_cells[b as usize] >= per_cells[q as usize] => Some(b),
+                _ => Some(q),
+            });
+            let rule = match back {
                 Some(q) => WallRule::Back(q),
                 None => {
                     let seen: Vec<String> = (0..4).filter(|&q| per_side[q] > 0).map(|q| format!("{} {}", NAMES[q], per_side[q])).collect();
