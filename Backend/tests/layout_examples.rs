@@ -7,7 +7,7 @@ use std::fs;
 use floorplan_backend::layout::graph::FaceGraph;
 use floorplan_backend::layout::model::{WallRule, WfcModel};
 use floorplan_backend::layout::placements::find_placements;
-use floorplan_backend::layout::{Layout, LayoutParams, layout_domain, layout_mesh};
+use floorplan_backend::layout::{FixedAssembly, Layout, LayoutParams, layout_domain, layout_mesh};
 use floorplan_backend::quads::mesh::Quads;
 use floorplan_backend::quads::types::QuadMesh;
 use floorplan_backend::topology::ops::{QuadMeshOps, TopologyOps};
@@ -332,4 +332,59 @@ fn metres_give_the_same_layout() {
     assert_eq!(mesh_u.face_count(), mesh_m.face_count());
     assert_eq!(layout_u.tiles, layout_m.tiles);
     assert_eq!(layout_u.rotations, layout_m.rotations);
+}
+
+fn fixed_of(a: &floorplan_backend::layout::PlacedAssembly) -> FixedAssembly {
+    FixedAssembly { pattern: a.pattern, cells: a.cells.clone(), rotations: a.rotations.clone() }
+}
+
+#[test]
+fn fixed_assemblies_keep_their_cells_and_rotation() {
+    let case = read("case.json");
+    let model = model();
+    let base = params(&case);
+    let first = layout_mesh(&mut case_mesh(&case), &model, &base).unwrap();
+    for a in &first.assemblies {
+        for seed in 100..105 {
+            let params = LayoutParams { seed, fixed: vec![fixed_of(a)], ..base.clone() };
+            let mut mesh = case_mesh(&case);
+            let layout = layout_mesh(&mut mesh, &model, &params).unwrap();
+            let graph = FaceGraph::new(&mesh, &params.windows, params.tolerance).unwrap();
+            assert_valid(&layout, &graph, &model, &params);
+            assert_eq!(fixed_of(&layout.assemblies[0]), fixed_of(a), "{}", layout.status);
+            assert!(layout.status.contains("(1 fixed)"), "{}", layout.status);
+        }
+    }
+}
+
+#[test]
+fn fixed_assemblies_that_do_not_fit_are_dropped() {
+    let case = read("case.json");
+    let model = model();
+    let base = params(&case);
+    let first = layout_mesh(&mut case_mesh(&case), &model, &base).unwrap();
+    let f = fixed_of(&first.assemblies[0]);
+    let nowhere = FixedAssembly { cells: vec![usize::MAX; f.cells.len()], ..f.clone() };
+    let params = LayoutParams { fixed: vec![f.clone(), f.clone(), nowhere], ..base.clone() };
+    let mut mesh = case_mesh(&case);
+    let layout = layout_mesh(&mut mesh, &model, &params).unwrap();
+    let graph = FaceGraph::new(&mesh, &params.windows, params.tolerance).unwrap();
+    assert_valid(&layout, &graph, &model, &params);
+    assert!(layout.status.contains("(1 fixed)"), "{}", layout.status);
+    let dropped = layout.boundary_errors.iter().filter(|e| e.starts_with("Fixed assembly")).count();
+    assert_eq!(dropped, 2, "{:?}", layout.boundary_errors);
+}
+
+#[test]
+fn fixed_assemblies_of_categories_without_a_quota_are_placed() {
+    let case = read("case.json");
+    let model = model();
+    let base = params(&case);
+    let first = layout_mesh(&mut case_mesh(&case), &model, &base).unwrap();
+    let storage = first.assemblies.iter().find(|a| a.category == "Storage").unwrap();
+    let params = LayoutParams { quotas: vec![("Bed_large".into(), 1)], fixed: vec![fixed_of(storage)], ..base.clone() };
+    let layout = layout_mesh(&mut case_mesh(&case), &model, &params).unwrap();
+    assert_eq!(fixed_of(&layout.assemblies[0]), fixed_of(storage));
+    assert_eq!(layout.assemblies.iter().filter(|a| a.category == "Storage").count(), 1);
+    assert!(layout.assemblies.iter().any(|a| a.category == "Bed_large"), "{}", layout.status);
 }

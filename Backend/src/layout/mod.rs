@@ -21,7 +21,7 @@ use self::graph::FaceGraph;
 use self::model::WfcModel;
 use self::placements::{Placement, find_placements};
 use self::rng::Rng;
-use self::solver::{Problem, solve, wall_runs};
+use self::solver::{Problem, Run, feasible_after, solve, wall_runs};
 
 #[derive(Debug)]
 pub enum LayoutError {
@@ -57,12 +57,26 @@ pub struct LayoutParams {
     pub rotate: bool,
     /// After the quotas, keep placing assemblies (favouring under-represented categories).
     pub fill: bool,
+    /// Assemblies placed before solving, in this order (manual placements): they count toward the quota and keep
+    /// their rotation. One with no valid position, or that does not fit next to the earlier ones, is dropped (with a
+    /// boundary error).
+    pub fixed: Vec<FixedAssembly>,
 }
 
 impl Default for LayoutParams {
     fn default() -> Self {
-        Self { windows: Vec::new(), quotas: Vec::new(), seed: 0, max_attempts: 1000, tolerance: 1e-3, rotate: true, fill: false }
+        Self { windows: Vec::new(), quotas: Vec::new(), seed: 0, max_attempts: 1000, tolerance: 1e-3, rotate: true, fill: false, fixed: Vec::new() }
     }
+}
+
+/// An assembly at a given position, as [`PlacedAssembly`] reports it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FixedAssembly {
+    pub pattern: usize,
+    /// Face index of every cell, in pattern order.
+    pub cells: Vec<usize>,
+    /// Rotation of every cell; kept when the position allows it, else one that does is chosen.
+    pub rotations: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -99,54 +113,13 @@ pub struct Layout {
 /// returned and also written into the mesh: face dictionaries get `wfc_tile`, `wfc_rotation` and
 /// `wfc_group` (assembly index or null), boundary edges get `wfc_open`.
 pub fn layout_mesh(mesh: &mut QuadMesh, model: &WfcModel, params: &LayoutParams) -> Result<Layout, LayoutError> {
-    mesh.orient_ccw();
-    let graph = FaceGraph::new(mesh, &params.windows, params.tolerance)?;
+    let Prepared { graph, quota, priority, placements, runs, fixed, boundary_errors } = prepare(mesh, model, params, &[])?;
     let n = graph.len();
-    let mut boundary_errors = Vec::new();
     let mut constraint_errors = Vec::new();
-
-    let mut quota = vec![0u32; model.categories.len()];
-    let mut priority = Vec::new();
-    for (name, count) in &params.quotas {
-        match model.category(name) {
-            Some(c) => {
-                quota[c] = *count;
-                if !priority.contains(&c) {
-                    priority.push(c);
-                }
-            }
-            None => boundary_errors.push(format!("GroupCounts contains '{name}' which is not a category in the model.")),
-        }
-    }
-    priority.retain(|&c| quota[c] > 0);
-    for (block, warning) in &model.warnings {
-        if model.patterns.iter().any(|p| p.block_name == *block && quota[p.category] > 0) {
-            boundary_errors.push(warning.clone());
-        }
-    }
-
-    let mut placements: Vec<Placement> = Vec::new();
-    for (pi, pat) in model.patterns.iter().enumerate() {
-        if quota[pat.category] == 0 {
-            continue;
-        }
-        let found = find_placements(model, pi, &graph, params.rotate);
-        if found.is_empty() {
-            let name: Vec<&str> = pat.cells.iter().map(|c| model.tile_name(c.tile)).collect();
-            boundary_errors.push(format!(
-                "Assembly {pi} [{}] ({}, {}) has no valid position on the target mesh.",
-                name.join("+"), pat.block_name, model.categories[pat.category]
-            ));
-        }
-        placements.extend(found);
-    }
-
-    let points: Vec<Vec<Pt2>> = graph.ids.iter().map(|&id| mesh.face_points(id).unwrap_or_default()).collect();
-    if points.iter().any(|p| p.len() != 4) {
-        return Err(LayoutError::Mesh("target mesh must contain quads only".into()));
-    }
-    let runs = wall_runs(model, &graph, &points, &placements);
-    let problem = Problem { model, graph: &graph, placements: &placements, quota: quota.clone(), priority, fixed: Vec::new(), fill: params.fill, runs };
+    let problem = Problem {
+        model, graph: &graph, placements: &placements, quota: quota.clone(), priority,
+        fixed: fixed.iter().map(|(i, _)| *i).collect(), fill: params.fill, runs,
+    };
     let best = solve(&problem, params.seed, params.max_attempts);
 
     let mut tiles = vec![model.empty; n];
@@ -163,25 +136,18 @@ pub fn layout_mesh(mesh: &mut QuadMesh, model: &WfcModel, params: &LayoutParams)
             let mut per_category = vec![0u32; model.categories.len()];
             for (gi, &p) in best.chosen.iter().enumerate() {
                 let pl = &placements[p];
-                let rots = rng.choose(&pl.rots).clone();
+                let mut rots = rng.choose(&pl.rots).clone();
+                // the fixed assemblies come first, in order: they keep their rotation where it fits
+                if let Some((_, want)) = fixed.get(gi).filter(|(_, want)| pl.rots.contains(want)) {
+                    rots = want.clone();
+                }
                 for k in 0..pl.cells.len() {
                     tiles[pl.cells[k]] = pl.tiles[k];
                     rotations[pl.cells[k]] = rots[k];
                     group_of[pl.cells[k]] = Some(gi);
                 }
                 per_category[pl.category] += 1;
-                let backs = model.patterns[pl.pattern].back_side.iter().enumerate()
-                    .map(|(k, b)| b.map(|s| (s as usize + rots[k]) % 4).filter(|&s| graph.closed[pl.cells[k]] & (1 << s) != 0))
-                    .collect();
-                assemblies.push(PlacedAssembly {
-                    pattern: pl.pattern,
-                    block_name: model.patterns[pl.pattern].block_name.clone(),
-                    category: model.categories[pl.category].clone(),
-                    cells: pl.cells.clone(),
-                    tiles: pl.tiles.iter().map(|&t| model.tile_name(t).to_string()).collect(),
-                    rotations: rots,
-                    backs,
-                });
+                assemblies.push(placed(model, &graph, pl, rots));
             }
             for (fi, &a) in tiles.iter().enumerate() {
                 if model.is_empty_like(a) {
@@ -230,6 +196,109 @@ pub fn layout_mesh(mesh: &mut QuadMesh, model: &WfcModel, params: &LayoutParams)
         boundary_errors,
         constraint_errors,
     })
+}
+
+/// Placement `pl` with rotation set `rots`, as the solver reports it.
+fn placed(model: &WfcModel, graph: &FaceGraph, pl: &Placement, rots: Vec<usize>) -> PlacedAssembly {
+    let backs = model.patterns[pl.pattern].back_side.iter().enumerate()
+        .map(|(k, b)| b.map(|s| (s as usize + rots[k]) % 4).filter(|&s| graph.closed[pl.cells[k]] & (1 << s) != 0))
+        .collect();
+    PlacedAssembly {
+        pattern: pl.pattern,
+        block_name: model.patterns[pl.pattern].block_name.clone(),
+        category: model.categories[pl.category].clone(),
+        cells: pl.cells.clone(),
+        tiles: pl.tiles.iter().map(|&t| model.tile_name(t).to_string()).collect(),
+        rotations: rots,
+        backs,
+    }
+}
+
+/// What the solver works on: the face graph, the quotas, every placement of the requested patterns and of the fixed
+/// and `extra` ones, their wall runs, and the fixed assemblies that fit (placement index, requested rotations).
+struct Prepared {
+    graph: FaceGraph,
+    quota: Vec<u32>,
+    priority: Vec<usize>,
+    placements: Vec<Placement>,
+    runs: Vec<Option<Run>>,
+    fixed: Vec<(usize, Vec<usize>)>,
+    boundary_errors: Vec<String>,
+}
+
+fn prepare(mesh: &mut QuadMesh, model: &WfcModel, params: &LayoutParams, extra: &[usize]) -> Result<Prepared, LayoutError> {
+    mesh.orient_ccw();
+    let graph = FaceGraph::new(mesh, &params.windows, params.tolerance)?;
+    let mut boundary_errors = Vec::new();
+
+    let mut quota = vec![0u32; model.categories.len()];
+    let mut priority = Vec::new();
+    for (name, count) in &params.quotas {
+        match model.category(name) {
+            Some(c) => {
+                quota[c] = *count;
+                if !priority.contains(&c) {
+                    priority.push(c);
+                }
+            }
+            None => boundary_errors.push(format!("GroupCounts contains '{name}' which is not a category in the model.")),
+        }
+    }
+    priority.retain(|&c| quota[c] > 0);
+    for (block, warning) in &model.warnings {
+        if model.patterns.iter().any(|p| p.block_name == *block && quota[p.category] > 0) {
+            boundary_errors.push(warning.clone());
+        }
+    }
+
+    let mut placements: Vec<Placement> = Vec::new();
+    for (pi, pat) in model.patterns.iter().enumerate() {
+        let requested = quota[pat.category] > 0;
+        if !requested && !extra.contains(&pi) && !params.fixed.iter().any(|f| f.pattern == pi) {
+            continue;
+        }
+        let found = find_placements(model, pi, &graph, params.rotate);
+        if found.is_empty() && requested {
+            let name: Vec<&str> = pat.cells.iter().map(|c| model.tile_name(c.tile)).collect();
+            boundary_errors.push(format!(
+                "Assembly {pi} [{}] ({}, {}) has no valid position on the target mesh.",
+                name.join("+"), pat.block_name, model.categories[pat.category]
+            ));
+        }
+        placements.extend(found);
+    }
+
+    let points: Vec<Vec<Pt2>> = graph.ids.iter().map(|&id| mesh.face_points(id).unwrap_or_default()).collect();
+    if points.iter().any(|p| p.len() != 4) {
+        return Err(LayoutError::Mesh("target mesh must contain quads only".into()));
+    }
+    let runs = wall_runs(model, &graph, &points, &placements);
+
+    // the fixed assemblies, each where it fits next to the ones accepted before it
+    let mut fixed: Vec<(usize, Vec<usize>)> = Vec::new();
+    {
+        let problem = Problem {
+            model, graph: &graph, placements: &placements, quota: quota.clone(), priority: Vec::new(),
+            fixed: Vec::new(), fill: false, runs: runs.clone(),
+        };
+        for f in &params.fixed {
+            let what = || {
+                let block = model.patterns.get(f.pattern).map_or("?", |p| p.block_name.as_str());
+                format!("Fixed assembly {} ({block}) on faces {:?}", f.pattern, f.cells)
+            };
+            let Some(i) = placements.iter().position(|pl| pl.pattern == f.pattern && pl.cells == f.cells) else {
+                boundary_errors.push(format!("{} has no valid position on the target mesh; dropped.", what()));
+                continue;
+            };
+            let applied: Vec<usize> = fixed.iter().map(|(j, _)| *j).collect();
+            if feasible_after(&problem, &applied, [i]).is_empty() {
+                boundary_errors.push(format!("{} does not fit next to the fixed assemblies before it; dropped.", what()));
+                continue;
+            }
+            fixed.push((i, f.rotations.clone()));
+        }
+    }
+    Ok(Prepared { graph, quota, priority, placements, runs, fixed, boundary_errors })
 }
 
 /// Quad-mesh the polygon `outer` (`l_tar`: target edge length) and lay out assemblies on it.

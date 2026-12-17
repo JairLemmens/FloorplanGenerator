@@ -279,6 +279,16 @@ impl<'a> State<'a> {
     }
 }
 
+/// The placements of `candidates` that are feasible once `applied` (taken as valid) are placed: free cells, edge and
+/// diagonal contacts seen in the sample, wall runs side by side only.
+pub fn feasible_after(p: &Problem, applied: &[usize], candidates: impl IntoIterator<Item = usize>) -> Vec<usize> {
+    let mut s = State::new(p);
+    for &i in applied {
+        s.apply(i);
+    }
+    candidates.into_iter().filter(|&i| s.feasible(i)).collect()
+}
+
 fn run_once(p: &Problem, rng: &mut Rng) -> Option<Attempt> {
     let mut s = State::new(p);
     for &i in &p.fixed {
